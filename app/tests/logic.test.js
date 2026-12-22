@@ -32,19 +32,74 @@ assert.deepStrictEqual(taps.map(e => st[e.id]), ['ok', 'ignored_already_running'
 // order of arrival does not matter
 assert.strictEqual(L.derive(taps.slice().reverse()).sessions.length, 1);
 
-// auto break, subcategory rollup, combination counted once, pace
+// auto break, subcategory rollup, combination counted once, default weighted pace (Mon-Sat=1, Sun=0.5 => 6.5)
 let s = run([
   ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
   ev('start', 'biz.deck', '2026-12-14T10:00'), ev('stop', 'biz.deck', '2026-12-14T11:00'),
-], '2026-12-18T12:00');
+], '2026-12-18T12:00'); // Friday: Fri(1) + Sat(1) + Sun(0.5) = 2.5 eq
 near(row(s, 'work').done, 7);
 near(row(s, 'biz').done, 1);
 near(row(s, 'biz.deck').done, 1);
 near(row(s, 'combo:c1').done, 1);
 assert.strictEqual(s.daysLeft, 3);
-near(row(s, 'work').perDay, 33 / 3);
+near(s.weekWeight, 6.5);
+near(s.weightLeft, 2.5);
+near(s.weightAfterToday, 1.5);
+near(row(s, 'work').basePerUnit, 40 / 6.5);
+near(row(s, 'work').doneBeforeToday, 7);
+near(row(s, 'work').doneToday, 0);
+near(row(s, 'work').perDay, 33 / 2.5);
+near(row(s, 'work').startPacePerUnit, 33 / 2.5);
+near(row(s, 'work').todayTarget, 33 / 2.5);
+near(row(s, 'work').nextPacePerUnit, 33 / 1.5);
+near(row(s, 'work').priorVariance, 7 - (40 / 6.5) * 4);
 near(s.total.target, 48);
 near(s.total.left, 33 + 7);
+
+// Sunday uses 0.5 weight: 15h done before Sun, 21h done on Sun (25h owed at Sun start, 4h left now)
+const sun = run([
+  ev('start', 'work', '2026-12-19T09:00'), ev('stop', 'work', '2026-12-20T01:00'),
+  ev('start', 'work', '2026-12-20T01:00'), ev('stop', 'work', '2026-12-20T21:00'),
+], '2026-12-20T22:00');
+near(sun.daysLeft, 1);
+near(sun.weightLeft, 0.5);
+near(sun.weightAfterToday, 0);
+near(row(sun, 'work').left, 4);
+near(row(sun, 'work').todayTarget, 25);
+near(row(sun, 'work').todayLeft, 4);
+assert.strictEqual(row(sun, 'work').nextPacePerUnit, null);
+
+// Configurable day weights repeat across weeks and affect only from effective week onward
+const custom = run([
+  ev('weights', '', '2026-12-14T08:00', { week: week + 7, weights: [1, 1, 1, 1, 1, 1, 0] }),
+], '2026-12-22T12:00'); // Tuesday of next week (Tue..Sat=5, Sun=0)
+near(custom.weekWeight, 6);
+near(custom.weightLeft, 5);
+near(custom.weightAfterToday, 4);
+near(row(custom, 'biz').basePerUnit, 8 / 6);
+near(row(custom, 'biz').byDay[6].planned, 0);
+
+// Prior week still uses default 6.5 weight
+const prev = run([
+  ev('weights', '', '2026-12-14T08:00', { week: week + 7, weights: [1, 1, 1, 1, 1, 1, 0] }),
+], '2026-12-22T12:00', week);
+near(prev.weekWeight, 6.5);
+
+// Sunday weight = 0 on Sunday: avoids division by zero
+const sunOff = run([
+  ev('weights', '', '2026-12-14T08:00', { week: week, weights: [1, 1, 1, 1, 1, 1, 0] }),
+], '2026-12-20T12:00');
+assert.strictEqual(row(sunOff, 'work').perDay, null);
+assert.strictEqual(row(sunOff, 'work').startPacePerUnit, null);
+near(row(sunOff, 'work').todayTarget, 0);
+near(row(sunOff, 'work').todayLeft, 0);
+
+// Seconds precision preserved (10s session)
+const secRun = run([
+  ev('start', 'biz', '2026-12-15T10:00:00'), ev('stop', 'biz', '2026-12-15T10:00:10'),
+], '2026-12-15T10:00:10');
+near(row(secRun, 'biz').done, 10 / 3600);
+near(row(secRun, 'biz').doneToday, 10 / 3600);
 
 // sessions split at the week boundary
 const late = [ev('start', 'biz', '2026-12-20T23:00'), ev('stop', 'biz', '2026-12-21T01:00')];
@@ -59,6 +114,16 @@ near(row(s, 'work').left, 70);
 near(row(s, 'biz').carry, 0);
 s = run(some.concat(ev('carry', '', '2026-12-21T08:00', { key: 'work', week: week + 7, hours: 5 })), '2026-12-22T10:00');
 near(row(s, 'work').carry, 5);
+
+// stop_rule stored, updated by id, and voidable
+const r1 = ev('stop_rule', '', '2026-12-14T08:00', { id: 'sr1', name: 'End work', cat: 'work', stopCats: ['biz.deck'], startCats: ['sport'], autoOnStop: true, showButton: true });
+const r2 = ev('stop_rule', '', '2026-12-14T09:00', { id: 'sr1', name: 'End work v2', cat: 'work', stopCats: [], startCats: ['killing-time'], autoOnStop: true, showButton: false });
+let stRules = L.derive([r1, r2]).stopRules.sr1;
+assert.strictEqual(stRules.name, 'End work v2');
+assert.deepStrictEqual(stRules.startCats, ['killing-time']);
+assert.strictEqual(stRules.showButton, false);
+stRules = L.derive([r1, r2, ev('void', '', '2026-12-14T09:01', { ref: r2.id })]).stopRules.sr1;
+assert.strictEqual(stRules.name, 'End work');
 
 // undo and edit
 const a = ev('start', 'biz', '2026-12-14T19:00'), b = ev('stop', 'biz', '2026-12-14T20:00');

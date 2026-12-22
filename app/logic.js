@@ -3,10 +3,11 @@
 var TZ_MS = 7 * 3600000; // Asia/Jakarta, no daylight saving
 var DAY_MS = 86400000;
 var HOUR_MS = 3600000;
+var DEFAULT_WEIGHTS = [1, 1, 1, 1, 1, 1, 0.5]; // Mon..Sun
 
 function dayIndex(ts) { return Math.floor((ts + TZ_MS) / DAY_MS); }
 function dayStart(day) { return day * DAY_MS - TZ_MS; }
-function weekday(day) { return (day + 3) % 7; } // 0 = Monday
+function weekday(day) { return (day + 3) % 7; } // 0 = Monday .. 6 = Sunday
 function weekOf(ts) { var d = dayIndex(ts); return d - weekday(d); }
 function weekLabel(week) { return new Date(week * DAY_MS).toISOString().slice(0, 10); }
 
@@ -18,6 +19,31 @@ function sortEvents(events) {
   });
 }
 
+function normalizeWeights(w) {
+  if (!Array.isArray(w) || w.length !== 7) return DEFAULT_WEIGHTS.slice();
+  var out = w.map(function (x) {
+    var n = Number(x);
+    return isFinite(n) && n >= 0 ? n : 0;
+  });
+  var sum = out.reduce(function (a, b) { return a + b; }, 0);
+  return sum > 0 ? out : DEFAULT_WEIGHTS.slice();
+}
+
+// Day weights repeat every week until changed. Defaults to Mon-Sat = 1, Sun = 0.5.
+function weightsFor(byWeek, week) {
+  var best = null;
+  Object.keys(byWeek || {}).forEach(function (w) {
+    if (+w <= week && (best === null || +w > best)) best = +w;
+  });
+  return best === null ? DEFAULT_WEIGHTS.slice() : normalizeWeights(byWeek[best]);
+}
+
+function sumWeights(weights, fromIdx, toIdx) {
+  var s = 0;
+  for (var i = fromIdx; i <= toIdx; i++) s += weights[i] || 0;
+  return s;
+}
+
 function derive(events) {
   var sorted = sortEvents(events);
   var voided = {}, edits = {};
@@ -26,7 +52,7 @@ function derive(events) {
     if (e.action === 'edit') edits[e.data.ref] = e.data; // latest wins
   });
 
-  var cats = {}, combos = {}, targets = {}, carries = {};
+  var cats = {}, combos = {}, targets = {}, carries = {}, weights = {}, stopRules = {};
   var running = {}, sessions = [], status = {};
 
   sorted.forEach(function (e) {
@@ -51,6 +77,20 @@ function derive(events) {
       (targets[d.key] = targets[d.key] || {})[d.week] = d.hours;
     } else if (e.action === 'carry') {
       (carries[d.key] = carries[d.key] || {})[d.week] = d.hours;
+    } else if (e.action === 'weights') {
+      weights[d.week] = normalizeWeights(d.weights);
+    } else if (e.action === 'stop_rule') {
+      if (!d.id) return;
+      stopRules[d.id] = {
+        id: d.id,
+        name: d.name || '',
+        cat: d.cat || '*',
+        stopCats: Array.isArray(d.stopCats) ? d.stopCats : [],
+        startCats: Array.isArray(d.startCats) ? d.startCats : [],
+        autoOnStop: !!d.autoOnStop,
+        showButton: !!d.showButton,
+        archived: !!d.archived
+      };
     }
   });
 
@@ -67,7 +107,11 @@ function derive(events) {
     if (running[c].end != null || sessions.indexOf(running[c]) < 0) delete running[c];
   });
 
-  return { sessions: sessions, running: running, status: status, cats: cats, combos: combos, targets: targets, carries: carries };
+  return {
+    sessions: sessions, running: running, status: status,
+    cats: cats, combos: combos, targets: targets, carries: carries,
+    weights: weights, stopRules: stopRules
+  };
 }
 
 // Signed intervals: real sessions plus the automatic work break.
@@ -147,32 +191,151 @@ function carryInto(state, ivs, key, week) {
   return 0;
 }
 
-function summarize(state, now, week) {
-  var ivs = intervals(state, now);
+function summarize(state, now, week, precomputedIvs, carryCache) {
+  var ivs = precomputedIvs || intervals(state, now);
   var thisWeek = weekOf(now);
   if (week == null) week = thisWeek;
-  var daysLeft = week === thisWeek ? 7 - weekday(dayIndex(now)) : week > thisWeek ? 7 : 0;
+  var todayDay = dayIndex(now);
+  var todayWd = weekday(todayDay);
+  var weights = weightsFor(state.weights, week);
+  var weekWeight = sumWeights(weights, 0, 6);
+
+  var daysLeft = week === thisWeek ? 7 - todayWd : week > thisWeek ? 7 : 0;
+  var weightLeft = week === thisWeek ? sumWeights(weights, todayWd, 6) : week > thisWeek ? weekWeight : 0;
+  var weightAfterToday = week === thisWeek ? (todayWd < 6 ? sumWeights(weights, todayWd + 1, 6) : 0) : week > thisWeek ? weekWeight : 0;
+  var weightBeforeToday = week === thisWeek ? (todayWd > 0 ? sumWeights(weights, 0, todayWd - 1) : 0) : week < thisWeek ? weekWeight : 0;
+  var weightThroughToday = week === thisWeek ? sumWeights(weights, 0, todayWd) : weekWeight;
+  var todayWeight = week === thisWeek ? weights[todayWd] : null;
+  var weekStartMs = dayStart(week);
+  var todayStartMs = dayStart(todayDay);
+
   var rows = [];
   Object.keys(state.targets).sort().forEach(function (key) {
     var info = keyInfo(state, key);
     var target = targetFor(state.targets[key], week);
     if (!info || target == null) return;
-    var carry = carryInto(state, ivs, key, week);
+    var carry = carryCache && carryCache[key] != null ? carryCache[key] : carryInto(state, ivs, key, week);
+    var totalTarget = target + carry;
     var done = hoursInWeek(ivs, info.items, week);
-    var left = Math.max(0, target + carry - done);
-    rows.push({ key: key, name: info.name, kind: info.kind, items: info.items, target: target, carry: carry,
-      done: done, left: left, perDay: daysLeft ? left / daysLeft : null });
+    var left = Math.max(0, totalTarget - done);
+    var basePerUnit = weekWeight > 0 ? totalTarget / weekWeight : null;
+    var baseToday = todayWeight != null && basePerUnit != null ? basePerUnit * todayWeight : null;
+
+    var doneBeforeToday = week === thisWeek
+      ? (todayWd > 0 ? hoursIn(ivs, info.items, weekStartMs, todayStartMs) : 0)
+      : week < thisWeek ? done : 0;
+    var doneToday = week === thisWeek
+      ? hoursIn(ivs, info.items, todayStartMs, todayStartMs + DAY_MS)
+      : 0;
+    var expectedBeforeToday = basePerUnit != null ? basePerUnit * weightBeforeToday : 0;
+    var priorVariance = doneBeforeToday - expectedBeforeToday;
+    var scheduleVariance = basePerUnit != null ? done - basePerUnit * weightThroughToday : 0;
+    var startLeft = Math.max(0, totalTarget - doneBeforeToday);
+    var startPacePerUnit = weightLeft > 0 ? startLeft / weightLeft : null;
+    var todayTarget = todayWeight === 0 ? 0 : (todayWeight != null && startPacePerUnit != null ? startPacePerUnit * todayWeight : null);
+    var todayLeft = todayTarget != null ? Math.max(0, todayTarget - doneToday) : null;
+    var perDay = weightLeft > 0 ? left / weightLeft : null;
+    var nextPacePerUnit = weightAfterToday > 0 ? left / weightAfterToday : null;
+
+    var byDay = [];
+    for (var i = 0; i < 7; i++) {
+      var dId = week + i;
+      var dFrom = dayStart(dId);
+      var dActual = hoursIn(ivs, info.items, dFrom, dFrom + DAY_MS);
+      var dPlan = basePerUnit != null ? basePerUnit * weights[i] : null;
+      byDay.push({
+        day: dId, wd: i, weight: weights[i],
+        planned: dPlan, actual: dActual,
+        diff: dPlan != null ? dActual - dPlan : null,
+        isToday: week === thisWeek && i === todayWd,
+        isPast: dId < todayDay
+      });
+    }
+
+    rows.push({
+      key: key, name: info.name, kind: info.kind, items: info.items,
+      target: target, carry: carry, done: done, left: left,
+      startLeft: startLeft,
+      basePerUnit: basePerUnit, baseToday: baseToday,
+      doneBeforeToday: doneBeforeToday, doneToday: doneToday,
+      expectedBeforeToday: expectedBeforeToday,
+      priorVariance: priorVariance, scheduleVariance: scheduleVariance,
+      startPacePerUnit: startPacePerUnit,
+      todayTarget: todayTarget, todayLeft: todayLeft,
+      perDay: perDay, nextPacePerUnit: nextPacePerUnit,
+      byDay: byDay
+    });
   });
+
   // only category targets are added up, so no hour is owed twice
-  var total = { target: 0, carry: 0, done: 0, left: 0 };
-  rows.filter(function (r) { return r.kind === 'category'; }).forEach(function (r) {
-    total.target += r.target; total.carry += r.carry; total.done += r.done; total.left += r.left;
+  var total = {
+    target: 0, carry: 0, done: 0, left: 0, startLeft: 0,
+    doneBeforeToday: 0, doneToday: 0, todayTarget: 0, todayLeft: 0
+  };
+  var totalByDay = [0, 1, 2, 3, 4, 5, 6].map(function (i) {
+    var dId = week + i;
+    return {
+      day: dId, wd: i, weight: weights[i],
+      planned: null, actual: 0, diff: null,
+      isToday: week === thisWeek && i === todayWd,
+      isPast: dId < todayDay
+    };
   });
-  total.perDay = daysLeft ? total.left / daysLeft : null;
-  return { week: week, daysLeft: daysLeft, rows: rows, total: total, intervals: ivs };
+  rows.filter(function (r) { return r.kind === 'category'; }).forEach(function (r) {
+    total.target += r.target;
+    total.carry += r.carry;
+    total.done += r.done;
+    total.left += r.left;
+    total.startLeft += r.startLeft;
+    total.doneBeforeToday += r.doneBeforeToday;
+    total.doneToday += r.doneToday;
+    if (r.todayTarget != null) total.todayTarget += r.todayTarget;
+    if (r.todayLeft != null) total.todayLeft += r.todayLeft;
+    for (var i = 0; i < 7; i++) totalByDay[i].actual += r.byDay[i].actual;
+  });
+
+  var totalGoal = total.target + total.carry;
+  total.basePerUnit = weekWeight > 0 ? totalGoal / weekWeight : null;
+  total.baseToday = todayWeight != null && total.basePerUnit != null ? total.basePerUnit * todayWeight : null;
+  total.expectedBeforeToday = total.basePerUnit != null ? total.basePerUnit * weightBeforeToday : 0;
+  total.priorVariance = total.doneBeforeToday - total.expectedBeforeToday;
+  total.scheduleVariance = total.basePerUnit != null ? total.done - total.basePerUnit * weightThroughToday : 0;
+  total.startPacePerUnit = weightLeft > 0 ? total.startLeft / weightLeft : null;
+  total.todayTarget = todayWeight != null ? total.todayTarget : null;
+  total.todayLeft = todayWeight != null ? total.todayLeft : null;
+  total.perDay = weightLeft > 0 ? total.left / weightLeft : null;
+  total.nextPacePerUnit = weightAfterToday > 0 ? total.left / weightAfterToday : null;
+  for (var j = 0; j < 7; j++) {
+    totalByDay[j].planned = total.basePerUnit != null ? total.basePerUnit * weights[j] : null;
+    totalByDay[j].diff = totalByDay[j].planned != null ? totalByDay[j].actual - totalByDay[j].planned : null;
+  }
+  total.byDay = totalByDay;
+
+  return {
+    week: week,
+    isThisWeek: week === thisWeek,
+    isPast: week < thisWeek,
+    isFuture: week > thisWeek,
+    daysLeft: daysLeft,
+    weights: weights,
+    weekWeight: weekWeight,
+    weightLeft: weightLeft,
+    weightAfterToday: weightAfterToday,
+    weightBeforeToday: weightBeforeToday,
+    weightThroughToday: weightThroughToday,
+    todayWeight: todayWeight,
+    rows: rows,
+    total: total,
+    intervals: ivs
+  };
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { derive: derive, summarize: summarize, intervals: intervals, hoursInWeek: hoursInWeek,
-    weekOf: weekOf, weekLabel: weekLabel, dayIndex: dayIndex, dayStart: dayStart };
+  module.exports = {
+    DEFAULT_WEIGHTS: DEFAULT_WEIGHTS,
+    derive: derive, summarize: summarize, intervals: intervals,
+    hoursIn: hoursIn, hoursInWeek: hoursInWeek,
+    targetFor: targetFor, weightsFor: weightsFor, normalizeWeights: normalizeWeights,
+    weekOf: weekOf, weekLabel: weekLabel, dayIndex: dayIndex, dayStart: dayStart, weekday: weekday
+  };
 }

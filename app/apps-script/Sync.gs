@@ -1,7 +1,7 @@
 // Add to the existing Apps Script project together with Logic.gs (a paste of logic.js).
 // The old doGet buttons keep working. New sheets: app_events, app_sessions, app_summary.
 var APP_HEADER = ['id', 'ts', 'device', 'action', 'category', 'data', 'received', 'status'];
-var ACTIONS = ['start', 'stop', 'void', 'edit', 'import', 'cat', 'combo', 'target', 'carry'];
+var ACTIONS = ['start', 'stop', 'void', 'edit', 'import', 'cat', 'combo', 'target', 'carry', 'weights', 'stop_rule'];
 var LEGACY = {
   'work-records': 'work', 'cari-kerja': 'cari-kerja', 'biz': 'biz', 'sport': 'sport', 'bersih2': 'bersih2',
   'belanja-penting': 'belanja-penting', 'cari-kos': 'cari-kos', 'hp-storage': 'hp-storage',
@@ -91,6 +91,8 @@ function rebuild() {
   sh.getRange(2, 8, n, 1).setValues(events.map(function (e) { return [state.status[e.id] || 'ok']; }));
 
   var now = Date.now();
+  // Timestamps and float hours preserve full millisecond/second precision;
+  // in Sheets, display any hours column as duration via =col/24 formatted as [h]:mm:ss.
   var sessions = intervals(state, now).map(function (v) {
     return [v.cat, v.cat.split('.')[0], new Date(v.start), new Date(v.end), (v.end - v.start) / HOUR_MS * v.mult,
       weekLabel(weekOf(v.start)), v.auto ? 'auto break' : ''];
@@ -101,10 +103,24 @@ function rebuild() {
   for (var back = 11; back >= 0; back--) {
     var s = summarize(state, now, weekOf(now) - back * 7);
     s.rows.forEach(function (r) {
-      summary.push([weekLabel(s.week), r.name, r.kind, r.target, r.carry, r.done, r.left, r.perDay === null ? '' : r.perDay]);
+      summary.push([
+        weekLabel(s.week), r.name, r.kind, r.target, r.carry, r.done, r.left,
+        r.perDay === null ? '' : r.perDay,
+        s.daysLeft, s.weightLeft, s.weekWeight,
+        r.basePerUnit === null ? '' : r.basePerUnit,
+        r.startPacePerUnit === null ? '' : r.startPacePerUnit,
+        r.todayTarget === null ? '' : r.todayTarget,
+        r.doneToday,
+        r.todayLeft === null ? '' : r.todayLeft,
+        r.priorVariance
+      ]);
     });
   }
-  write_('app_summary', ['week', 'item', 'kind', 'target_h', 'carry_h', 'done_h', 'left_h', 'per_day_h'], summary);
+  write_('app_summary', [
+    'week', 'item', 'kind', 'target_h', 'carry_h', 'done_h', 'left_h', 'per_day_h',
+    'days_left', 'weight_left', 'week_weight', 'base_day_h', 'start_pace_h',
+    'today_target_h', 'done_today_h', 'today_left_h', 'prior_var_h'
+  ], summary);
 }
 
 function write_(name, header, rows) {

@@ -32,25 +32,33 @@ const post = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringif
 
 assert.strictEqual(post({ key: 'nope', events: [] }).ok, false);
 const t = Date.parse('2026-12-14T19:00:00+07:00');
+const week = ctx.weekOf(t);
 const events = [
   { id: 'a', ts: t, device: '=HACK()', action: 'start', cat: 'biz', data: {} },
-  { id: 'b', ts: t + 3600000, device: 'mac', action: 'stop', cat: 'biz', data: {} },
+  { id: 'b', ts: t + 3615000, device: 'mac', action: 'stop', cat: 'biz', data: {} },
+  { id: 'w', ts: t + 3616000, device: 'mac', action: 'weights', cat: '', data: { week: week, weights: [1, 1, 1, 1, 1, 1, 0.5] } },
+  { id: 'r', ts: t + 3617000, device: 'mac', action: 'stop_rule', cat: '', data: { id: 'sr1', name: 'Rest', cat: 'work', stopCats: [], startCats: ['biz'], autoOnStop: true, showButton: true } },
+  { id: 'tg', ts: t + 3618000, device: 'mac', action: 'target', cat: '', data: { key: 'biz', week: week, hours: 13 } },
 ];
 let out = post({ key: 'secret', since: 0, events });
 assert(out.ok, out.error);
-assert.strictEqual(out.cursor, 2);
+assert.strictEqual(out.cursor, 5);
 assert.strictEqual(out.events[0].device, 'HACK()');
-out = post({ key: 'secret', since: 2, events }); // retry must not duplicate
+assert.strictEqual(sheets.app_summary.rows[0].length, 17);
+out = post({ key: 'secret', since: 5, events }); // retry must not duplicate
 assert(out.ok, out.error);
 assert.strictEqual(out.events.length, 0);
-assert.strictEqual(sheets.app_events.rows.length, 3);
+assert.strictEqual(sheets.app_events.rows.length, 6);
 assert.strictEqual(sheets.app_sessions.rows.length, 2);
+
+// seconds preserved in app_sessions (3615s = 1h 0m 15s)
+assert(Math.abs(sheets.app_sessions.rows[1][4] - 3615 / 3600) < 1e-9);
 
 // history import is repeatable and keeps the subtracting rows
 const d = h => vm.runInContext(`new Date(${t + h * 3600000})`, ctx);
 sheets['work-records'] = sheet([['start', 'end', 'type'], [d(-48), d(-40), 1], [d(-47), d(-46), -1], [d(-30), '', 1]]);
 ctx.importHistory();
 ctx.importHistory();
-assert.strictEqual(sheets.app_events.rows.length, 1 + 2 + 3);
+assert.strictEqual(sheets.app_events.rows.length, 1 + 5 + 3);
 assert.strictEqual(sheets.app_sessions.rows.length, 1 + 3);
 console.log('all sync tests passed');
