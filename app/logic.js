@@ -13,6 +13,21 @@ function weekLabel(week) { return new Date(week * DAY_MS).toISOString().slice(0,
 
 function matches(cat, item) { return cat === item || cat.indexOf(item + '.') === 0; }
 
+function replacePrefix(cat, from, to) {
+  if (!cat || !from || !to) return cat;
+  if (cat === from) return to;
+  if (cat.indexOf(from + '.') === 0) return to + cat.slice(from.length);
+  return cat;
+}
+
+function dedupe(arr) {
+  var seen = {}, out = [];
+  (arr || []).forEach(function (x) {
+    if (!seen[x]) { seen[x] = true; out.push(x); }
+  });
+  return out;
+}
+
 function sortEvents(events) {
   return events.slice().sort(function (a, b) {
     return a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -44,15 +59,55 @@ function sumWeights(weights, fromIdx, toIdx) {
   return s;
 }
 
+function orderedPaths(paths, catOrders) {
+  var orders = catOrders || {};
+  var set = {};
+  (paths || []).forEach(function (p) { set[p] = true; });
+  var byParent = {};
+  Object.keys(set).forEach(function (p) {
+    var idx = p.lastIndexOf('.');
+    var parent = idx < 0 ? '' : p.slice(0, idx);
+    // If parent is missing from the visible set, attach at root.
+    if (parent && !set[parent]) parent = '';
+    (byParent[parent] = byParent[parent] || []).push(p);
+  });
+  function cmp(a, b) {
+    var oa = orders[a] != null && isFinite(orders[a]) ? orders[a] : 1e9;
+    var ob = orders[b] != null && isFinite(orders[b]) ? orders[b] : 1e9;
+    if (oa !== ob) return oa - ob;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  var out = [];
+  function walk(parent) {
+    var kids = (byParent[parent] || []).sort(cmp);
+    kids.forEach(function (k) { out.push(k); walk(k); });
+  }
+  walk('');
+  return out;
+}
+
+function remapWeekMap(map, from, to) {
+  var out = {};
+  Object.keys(map || {}).forEach(function (k) {
+    if (k.indexOf('combo:') === 0) {
+      out[k] = Object.assign({}, map[k]);
+      return;
+    }
+    var nk = replacePrefix(k, from, to);
+    out[nk] = Object.assign({}, out[nk] || {}, map[k]);
+  });
+  return out;
+}
+
 function derive(events) {
   var sorted = sortEvents(events);
   var voided = {}, edits = {};
   sorted.forEach(function (e) {
-    if (e.action === 'void') voided[e.data.ref] = true;
-    if (e.action === 'edit') edits[e.data.ref] = e.data; // latest wins
+    if (e.action === 'void' && e.data && e.data.ref) voided[e.data.ref] = true;
+    if (e.action === 'edit' && e.data && e.data.ref) edits[e.data.ref] = e.data; // latest wins
   });
 
-  var cats = {}, combos = {}, targets = {}, carries = {}, weights = {}, stopRules = {};
+  var cats = {}, catOrders = {}, combos = {}, targets = {}, carries = {}, weights = {}, stopRules = {}, alarms = {};
   var running = {}, sessions = [], status = {};
 
   sorted.forEach(function (e) {
@@ -70,7 +125,91 @@ function derive(events) {
     } else if (e.action === 'import') {
       sessions.push({ id: e.id, cat: e.cat, start: d.start, end: d.end, mult: d.mult, device: e.device, imported: true });
     } else if (e.action === 'cat') {
-      cats[e.cat] = { path: e.cat, label: d.label || '', archived: !!d.archived, pausesWork: !!d.pausesWork, carry: !!d.carry };
+      var prev = cats[e.cat];
+      cats[e.cat] = {
+        path: e.cat,
+        label: d.label != null ? String(d.label) : (prev ? prev.label : ''),
+        archived: d.archived !== undefined ? !!d.archived : false,
+        pausesWork: d.pausesWork !== undefined ? !!d.pausesWork : (prev ? prev.pausesWork : false),
+        carry: e.cat.indexOf('.') >= 0 ? false : (d.carry !== undefined ? !!d.carry : false)
+      };
+    } else if (e.action === 'cat_order') {
+      if (!d.orders || typeof d.orders !== 'object') return;
+      Object.keys(d.orders).forEach(function (p) {
+        var n = Number(d.orders[p]);
+        if (isFinite(n)) catOrders[p] = n;
+      });
+    } else if (e.action === 'move_cat') {
+      var from = d.from || '', to = d.to || '';
+      if (!from || !to || from === to || matches(to, from)) {
+        status[e.id] = 'ignored_invalid_move';
+        return;
+      }
+      if (cats[to] && !cats[to].archived) {
+        status[e.id] = 'ignored_target_exists';
+        return;
+      }
+      sessions.forEach(function (s) {
+        if (matches(s.cat, from)) s.cat = replacePrefix(s.cat, from, to);
+      });
+      var newRunning = {};
+      Object.keys(running).forEach(function (rk) {
+        var nrk = replacePrefix(rk, from, to);
+        newRunning[nrk] = running[rk];
+      });
+      running = newRunning;
+
+      var newCats = {};
+      var movedKeys = {};
+      Object.keys(cats).forEach(function (ck) {
+        if (matches(ck, from)) {
+          var nck = replacePrefix(ck, from, to);
+          movedKeys[nck] = true;
+          var oldC = cats[ck];
+          newCats[nck] = {
+            path: nck,
+            label: ck === from && d.label != null ? String(d.label) : oldC.label,
+            archived: oldC.archived,
+            pausesWork: ck === from && d.pausesWork !== undefined ? !!d.pausesWork : oldC.pausesWork,
+            carry: nck.indexOf('.') >= 0 ? false : (ck === from && d.carry !== undefined ? !!d.carry : oldC.carry)
+          };
+        }
+      });
+      Object.keys(cats).forEach(function (ck) {
+        if (!matches(ck, from) && !movedKeys[ck]) newCats[ck] = cats[ck];
+      });
+      cats = newCats;
+
+      var newOrders = {};
+      var movedOrderKeys = {};
+      Object.keys(catOrders).forEach(function (ok) {
+        if (matches(ok, from)) {
+          var nok = replacePrefix(ok, from, to);
+          movedOrderKeys[nok] = true;
+          newOrders[nok] = catOrders[ok];
+        }
+      });
+      Object.keys(catOrders).forEach(function (ok) {
+        if (!matches(ok, from) && !movedOrderKeys[ok]) newOrders[ok] = catOrders[ok];
+      });
+      catOrders = newOrders;
+
+      targets = remapWeekMap(targets, from, to);
+      carries = remapWeekMap(carries, from, to);
+
+      Object.keys(combos).forEach(function (cid) {
+        combos[cid].items = dedupe(combos[cid].items.map(function (it) { return replacePrefix(it, from, to); }));
+      });
+      Object.keys(stopRules).forEach(function (rid) {
+        var sr = stopRules[rid];
+        if (sr.cat && sr.cat !== '*') sr.cat = replacePrefix(sr.cat, from, to);
+        sr.stopCats = dedupe(sr.stopCats.map(function (c) { return replacePrefix(c, from, to); }));
+        sr.startCats = dedupe(sr.startCats.map(function (c) { return replacePrefix(c, from, to); }));
+      });
+      Object.keys(alarms).forEach(function (aid) {
+        var al = alarms[aid];
+        if (al.cat && al.cat !== '*') al.cat = replacePrefix(al.cat, from, to);
+      });
     } else if (e.action === 'combo') {
       combos[d.id] = { id: d.id, name: d.name, items: d.items, archived: !!d.archived };
     } else if (e.action === 'target') {
@@ -87,8 +226,22 @@ function derive(events) {
         cat: d.cat || '*',
         stopCats: Array.isArray(d.stopCats) ? d.stopCats : [],
         startCats: Array.isArray(d.startCats) ? d.startCats : [],
+        alarmId: d.alarmId || '',
         autoOnStop: !!d.autoOnStop,
         showButton: !!d.showButton,
+        archived: !!d.archived
+      };
+    } else if (e.action === 'alarm') {
+      if (!d.id) return;
+      alarms[d.id] = {
+        id: d.id,
+        name: d.name || '',
+        durationSec: Math.max(1, Math.round(Number(d.durationSec) || 60)),
+        snoozeSec: Math.max(10, Math.round(Number(d.snoozeSec) || 300)),
+        triggerOn: d.triggerOn === 'start' || d.triggerOn === 'stop' ? d.triggerOn : 'manual',
+        cat: d.cat || '',
+        sound: d.sound !== false,
+        vibrate: d.vibrate !== false,
         archived: !!d.archived
       };
     }
@@ -109,8 +262,8 @@ function derive(events) {
 
   return {
     sessions: sessions, running: running, status: status,
-    cats: cats, combos: combos, targets: targets, carries: carries,
-    weights: weights, stopRules: stopRules
+    cats: cats, catOrders: catOrders, combos: combos, targets: targets, carries: carries,
+    weights: weights, stopRules: stopRules, alarms: alarms
   };
 }
 
@@ -210,7 +363,10 @@ function summarize(state, now, week, precomputedIvs, carryCache) {
   var todayStartMs = dayStart(todayDay);
 
   var rows = [];
-  Object.keys(state.targets).sort().forEach(function (key) {
+  var allKeys = Object.keys(state.targets);
+  var catKeys = orderedPaths(allKeys.filter(function (k) { return k.indexOf('combo:') !== 0; }), state.catOrders);
+  var comboKeys = allKeys.filter(function (k) { return k.indexOf('combo:') === 0; }).sort();
+  catKeys.concat(comboKeys).forEach(function (key) {
     var info = keyInfo(state, key);
     var target = targetFor(state.targets[key], week);
     if (!info || target == null) return;
@@ -333,6 +489,7 @@ function summarize(state, now, week, precomputedIvs, carryCache) {
 if (typeof module !== 'undefined') {
   module.exports = {
     DEFAULT_WEIGHTS: DEFAULT_WEIGHTS,
+    matches: matches, replacePrefix: replacePrefix, orderedPaths: orderedPaths,
     derive: derive, summarize: summarize, intervals: intervals,
     hoursIn: hoursIn, hoursInWeek: hoursInWeek,
     targetFor: targetFor, weightsFor: weightsFor, normalizeWeights: normalizeWeights,

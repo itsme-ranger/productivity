@@ -115,15 +115,52 @@ near(row(s, 'biz').carry, 0);
 s = run(some.concat(ev('carry', '', '2026-12-21T08:00', { key: 'work', week: week + 7, hours: 5 })), '2026-12-22T10:00');
 near(row(s, 'work').carry, 5);
 
-// stop_rule stored, updated by id, and voidable
-const r1 = ev('stop_rule', '', '2026-12-14T08:00', { id: 'sr1', name: 'End work', cat: 'work', stopCats: ['biz.deck'], startCats: ['sport'], autoOnStop: true, showButton: true });
-const r2 = ev('stop_rule', '', '2026-12-14T09:00', { id: 'sr1', name: 'End work v2', cat: 'work', stopCats: [], startCats: ['killing-time'], autoOnStop: true, showButton: false });
+// stop_rule stored, updated by id (with optional alarmId), and voidable
+const r1 = ev('stop_rule', '', '2026-12-14T08:00', { id: 'sr1', name: 'End work', cat: 'work', stopCats: ['biz.deck'], startCats: ['sport'], alarmId: 'al1', autoOnStop: true, showButton: true });
+const r2 = ev('stop_rule', '', '2026-12-14T09:00', { id: 'sr1', name: 'End work v2', cat: 'work', stopCats: [], startCats: ['killing-time'], alarmId: '', autoOnStop: true, showButton: false });
 let stRules = L.derive([r1, r2]).stopRules.sr1;
 assert.strictEqual(stRules.name, 'End work v2');
 assert.deepStrictEqual(stRules.startCats, ['killing-time']);
+assert.strictEqual(stRules.alarmId, '');
 assert.strictEqual(stRules.showButton, false);
 stRules = L.derive([r1, r2, ev('void', '', '2026-12-14T09:01', { ref: r2.id })]).stopRules.sr1;
 assert.strictEqual(stRules.name, 'End work');
+assert.strictEqual(stRules.alarmId, 'al1');
+
+// cat_order and orderedPaths hierarchical sorting
+const ord = L.derive(setup.concat([ev('cat_order', '', '2026-12-14T08:00', { orders: { biz: 0, work: 10 } })]));
+assert.deepStrictEqual(L.orderedPaths(['work', 'biz', 'biz.deck'], ord.catOrders), ['biz', 'biz.deck', 'work']);
+
+// alarm stored, updated by id, voidable
+const al1 = ev('alarm', '', '2026-12-14T08:00', { id: 'al1', name: 'Sprint', durationSec: 1500, snoozeSec: 300, triggerOn: 'start', cat: 'biz.deck', sound: true, vibrate: false });
+const al2 = ev('alarm', '', '2026-12-14T08:05', { id: 'al1', name: 'Sprint v2', durationSec: 1800, snoozeSec: 180, triggerOn: 'manual', cat: '', sound: false, vibrate: true });
+assert.strictEqual(L.derive([al1, al2]).alarms.al1.durationSec, 1800);
+assert.strictEqual(L.derive([al1, al2, ev('void', '', '2026-12-14T08:06', { ref: al2.id })]).alarms.al1.name, 'Sprint');
+
+// move_cat migrates sessions, running timer, cats, targets, combos, stop_rules, alarms, catOrders; void undoes cleanly
+const moveEv = ev('move_cat', '', '2026-12-15T12:00', { from: 'biz', to: 'side', label: 'Side Biz' });
+const movedEvents = setup.concat([
+  al1, r1,
+  ev('cat_order', '', '2026-12-14T08:00', { orders: { biz: 0, work: 10 } }),
+  ev('start', 'biz.deck', '2026-12-15T10:00'),
+  moveEv,
+]);
+const mState = L.derive(movedEvents);
+assert(mState.cats['side'] && mState.cats['side.deck']);
+assert(!mState.cats['biz'] && !mState.cats['biz.deck']);
+assert.strictEqual(mState.cats['side'].label, 'Side Biz');
+assert(mState.running['side.deck']);
+assert(!mState.running['biz.deck']);
+assert.strictEqual(mState.sessions[0].cat, 'side.deck');
+assert.strictEqual(L.targetFor(mState.targets['side'], week), 8);
+assert.strictEqual(L.targetFor(mState.targets['side.deck'], week), 3);
+assert.deepStrictEqual(mState.combos.c1.items, ['side', 'side.deck']);
+assert.deepStrictEqual(mState.stopRules.sr1.stopCats, ['side.deck']);
+assert.strictEqual(mState.alarms.al1.cat, 'side.deck');
+assert.strictEqual(mState.catOrders['side'], 0);
+// Voiding move_cat restores everything cleanly
+const unmoved = L.derive(movedEvents.concat([ev('void', '', '2026-12-15T12:05', { ref: moveEv.id })]));
+assert(unmoved.cats['biz'] && unmoved.running['biz.deck'] && !unmoved.cats['side']);
 
 // undo and edit
 const a = ev('start', 'biz', '2026-12-14T19:00'), b = ev('stop', 'biz', '2026-12-14T20:00');

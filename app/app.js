@@ -6,10 +6,16 @@ const conf = (k, v) => v === undefined ? localStorage.getItem(k) || '' : localSt
 const DEFAULTS = ['work', 'cari-kerja', 'biz', 'sport', 'bersih2', 'belanja-penting', 'cari-kos', 'hp-storage', 'productivity', 'baca', 'killing-time'];
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const SEC_EPS = 0.5 / 3600; // half-second tolerance matching seconds display rounding
+const BASE_TITLE = document.title || 'Time Tracker';
 
 let db, events = [], state, tab = 'Home', weekShift = 0, syncError = '', syncing = false;
-let openDetails = new Set();
-let summaryCache = null; // { week, day, carryCache, weekSessions, weekTrend }
+let historyCat = '', historyLimit = 150;
+let openDetails = new Set(); // summary cards are collapsed unless added here
+let summaryCache = null; // { week, day, carryCache, liveState, full }
+let storageInfo = { persisted: null, usage: null, quota: null };
+let activeAlarms = [];
+let audioCtx = null;
+let lastChimeAt = 0;
 
 // ---------- storage ----------
 const idb = req => new Promise((ok, fail) => { req.onsuccess = () => ok(req.result); req.onerror = () => fail(req.error); });
@@ -26,10 +32,38 @@ function save(list) {
     t.oncomplete = ok; t.onerror = () => fail(t.error);
   });
 }
+function replaceAllEvents(list) {
+  return new Promise((ok, fail) => {
+    const t = db.transaction('events', 'readwrite');
+    const store = t.objectStore('events');
+    store.clear();
+    list.forEach(e => store.put(e));
+    t.oncomplete = ok; t.onerror = () => fail(t.error);
+  });
+}
+async function checkStorageStatus() {
+  try {
+    if (navigator.storage && navigator.storage.persisted) {
+      storageInfo.persisted = await navigator.storage.persisted();
+    }
+    if (navigator.storage && navigator.storage.estimate) {
+      const est = await navigator.storage.estimate();
+      storageInfo.usage = est.usage != null ? est.usage : null;
+      storageInfo.quota = est.quota != null ? est.quota : null;
+    }
+  } catch (_) {}
+}
 async function record(action, cat, data, opts) {
   const last = events.reduce((m, e) => Math.max(m, e.ts), 0);
-  const e = { id: newId(), ts: Math.max(Date.now(), last > Date.now() + 60000 ? 0 : last + 1),
-    device: conf('device') || 'device', action, cat: cat || '', data: data || {}, pending: 1 };
+  const e = {
+    id: newId(),
+    ts: Math.max(Date.now(), last > Date.now() + 60000 ? 0 : last + 1),
+    device: conf('device') || 'device',
+    action,
+    cat: cat || '',
+    data: data || {},
+    pending: 1
+  };
   await save([e]);
   events.push(e);
   if (!opts || !opts.batch) {
@@ -37,6 +71,204 @@ async function record(action, cat, data, opts) {
     sync();
   }
   return e;
+}
+
+// ---------- alarms (active runtime state in localStorage) ----------
+function loadActiveAlarms() {
+  try {
+    const raw = localStorage.getItem('alarms_active');
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+function saveActiveAlarms() {
+  try { localStorage.setItem('alarms_active', JSON.stringify(activeAlarms)); } catch (_) {}
+}
+function unlockAudio() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!audioCtx) audioCtx = new AC();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  } catch (_) {}
+}
+function playChime() {
+  try {
+    unlockAudio();
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    [880, 1046.5, 1318.5].forEach((freq, i) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.14);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.22, now + i * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.14 + 0.28);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now + i * 0.14);
+      osc.stop(now + i * 0.14 + 0.3);
+    });
+  } catch (_) {}
+}
+function triggerVibrate() {
+  try {
+    if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 500]);
+  } catch (_) {}
+}
+function notifyAlarm(inst) {
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      new Notification('Alarm: ' + inst.name, { body: 'Countdown finished.', tag: 'alarm-' + inst.instanceId });
+    }
+  } catch (_) {}
+}
+function launchAlarm(alarmDef, opts) {
+  if (!alarmDef) return;
+  const durationSec = Math.max(1, Math.round(Number(alarmDef.durationSec) || 60));
+  const snoozeSec = Math.max(10, Math.round(Number(alarmDef.snoozeSec) || 300));
+  const now = Date.now();
+  // Avoid duplicate active instance for the same saved alarm preset if fired by rule.
+  if (alarmDef.id && !(opts && opts.allowDuplicate)) {
+    const existing = activeAlarms.find(a => a.alarmId === alarmDef.id && !a.ringing);
+    if (existing) {
+      existing.endsAt = now + durationSec * 1000;
+      existing.durationSec = durationSec;
+      saveActiveAlarms();
+      paintRingBanner();
+      if (tab === 'Home') render();
+      return existing;
+    }
+  }
+  const inst = {
+    instanceId: newId(),
+    alarmId: alarmDef.id || '',
+    name: alarmDef.name || 'Countdown',
+    durationSec,
+    snoozeSec,
+    sound: alarmDef.sound !== false,
+    vibrate: alarmDef.vibrate !== false,
+    startedAt: now,
+    endsAt: now + durationSec * 1000,
+    ringing: false,
+    snoozeCount: 0
+  };
+  activeAlarms.push(inst);
+  saveActiveAlarms();
+  paintRingBanner();
+  if (tab === 'Home' && !(document.activeElement && document.activeElement.closest('#view form'))) render();
+  return inst;
+}
+function snoozeAlarm(instanceId, customSec) {
+  const a = activeAlarms.find(x => x.instanceId === instanceId);
+  if (!a) return;
+  const s = Math.max(10, Math.round(customSec || a.snoozeSec || 300));
+  a.startedAt = Date.now();
+  a.endsAt = Date.now() + s * 1000;
+  a.durationSec = s;
+  a.ringing = false;
+  a.snoozeCount = (a.snoozeCount || 0) + 1;
+  saveActiveAlarms();
+  paintRingBanner();
+  if (tab === 'Home') render();
+  toast(`Snoozed ${a.name} (+${fmtDurShort(s)})`);
+}
+function extendAlarm(instanceId, addSec) {
+  const a = activeAlarms.find(x => x.instanceId === instanceId);
+  if (!a) return;
+  const base = Math.max(Date.now(), a.endsAt);
+  a.endsAt = base + addSec * 1000;
+  a.durationSec = Math.max(a.durationSec, Math.round((a.endsAt - a.startedAt) / 1000));
+  a.ringing = false;
+  saveActiveAlarms();
+  paintRingBanner();
+  updateAlarmsLive();
+}
+function dismissAlarm(instanceId) {
+  activeAlarms = activeAlarms.filter(x => x.instanceId !== instanceId);
+  saveActiveAlarms();
+  paintRingBanner();
+  if (tab === 'Home' && !(document.activeElement && document.activeElement.closest('#view form'))) render();
+}
+function checkAlarms() {
+  if (!activeAlarms.length) {
+    if (document.title !== BASE_TITLE) document.title = BASE_TITLE;
+    return;
+  }
+  const now = Date.now();
+  let newlyRung = false;
+  let ringingList = [];
+  activeAlarms.forEach(a => {
+    if (now >= a.endsAt) {
+      if (!a.ringing) {
+        a.ringing = true;
+        newlyRung = true;
+        notifyAlarm(a);
+      }
+      ringingList.push(a);
+    }
+  });
+  if (newlyRung) {
+    saveActiveAlarms();
+    paintRingBanner();
+    if (tab === 'Home' && !(document.activeElement && document.activeElement.closest('#view form'))) render();
+  }
+  if (ringingList.length) {
+    document.title = (Math.floor(now / 1000) % 2 === 0 ? '🔔 ' : '⏰ ') + ringingList[0].name + ' — ' + BASE_TITLE;
+    if (newlyRung || now - lastChimeAt >= 4000) {
+      lastChimeAt = now;
+      if (ringingList.some(x => x.sound)) playChime();
+      if (ringingList.some(x => x.vibrate)) triggerVibrate();
+    }
+  } else if (document.title !== BASE_TITLE) {
+    document.title = BASE_TITLE;
+  }
+  updateAlarmsLive();
+}
+let lastRingSig = '';
+function paintRingBanner() {
+  const banner = $('#ring-banner');
+  if (!banner) return;
+  const ringing = activeAlarms.filter(a => a.ringing);
+  if (!ringing.length) {
+    lastRingSig = '';
+    banner.hidden = true;
+    banner.innerHTML = '';
+    if (document.title !== BASE_TITLE) document.title = BASE_TITLE;
+    return;
+  }
+  const sig = ringing.map(a => a.instanceId + ':' + a.snoozeSec).join('|');
+  banner.hidden = false;
+  if (sig !== lastRingSig) {
+    lastRingSig = sig;
+    banner.innerHTML = ringing.map(a => `
+      <div class="ring-row" style="margin-bottom:${ringing.length > 1 ? '8px' : '0'}">
+        <div><b>🔔 ${esc(a.name)}</b> <span class="num" data-ring-overdue="${esc(a.instanceId)}">· overdue ${fmtCountdown(Date.now() - a.endsAt)}</span></div>
+        <div class="btn-row" style="margin-top:0">
+          <button class="small" data-do="snoozeAlarm" data-id="${esc(a.instanceId)}">Snooze ${fmtDurShort(a.snoozeSec)}</button>
+          <button class="small" data-do="dismissAlarm" data-id="${esc(a.instanceId)}">Dismiss</button>
+        </div>
+      </div>`).join('');
+  }
+}
+function updateAlarmsLive() {
+  const now = Date.now();
+  activeAlarms.forEach(a => {
+    const remEl = document.querySelector(`[data-alarm-rem="${a.instanceId}"]`);
+    const barEl = document.querySelector(`[data-alarm-bar="${a.instanceId}"]`);
+    const ovEl = document.querySelector(`[data-ring-overdue="${a.instanceId}"]`);
+    const remMs = a.endsAt - now;
+    if (remEl) remEl.textContent = a.ringing ? 'RINGING +' + fmtCountdown(now - a.endsAt) : fmtCountdown(Math.max(0, remMs));
+    if (ovEl && a.ringing) ovEl.textContent = '· overdue ' + fmtCountdown(now - a.endsAt);
+    if (barEl) {
+      const total = Math.max(1000, a.durationSec * 1000);
+      const pct = a.ringing ? 100 : Math.min(100, Math.max(0, (total - remMs) / total * 100));
+      barEl.style.width = pct + '%';
+    }
+  });
 }
 
 // ---------- sync ----------
@@ -47,9 +279,15 @@ async function sync() {
     let more = true;
     while (more) {
       const batch = events.filter(e => e.pending).slice(0, 500);
-      const res = await fetch(conf('url'), { method: 'POST', headers: { 'Content-Type': 'text/plain' },
-        body: JSON.stringify({ key: conf('key'), since: +conf('cursor') || 0,
-          events: batch.map(({ pending, ...e }) => e) }) });
+      const res = await fetch(conf('url'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({
+          key: conf('key'),
+          since: +conf('cursor') || 0,
+          events: batch.map(({ pending, ...e }) => e)
+        })
+      });
       const out = await res.json();
       if (!out.ok) throw new Error(out.error || 'server refused');
       const byId = new Map(events.map(e => [e.id, e]));
@@ -81,8 +319,40 @@ function paintSync() {
 // ---------- helpers ----------
 const clock = ts => new Date(ts + TZ_MS).toISOString().slice(11, 19);
 const dateOf = ts => new Date(ts + TZ_MS).toISOString().slice(0, 10);
-const inputTime = ts => new Date(ts + TZ_MS).toISOString().slice(0, 19);
 const fmtW = w => Number(Number(w).toFixed(2)).toString();
+const fmtDurShort = sec => {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60), r = s % 60;
+  if (!m) return r + 's';
+  return r ? `${m}m ${r}s` : `${m}m`;
+};
+const fmtCountdown = ms => {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const hh = Math.floor(total / 3600);
+  const mm = Math.floor((total % 3600) / 60);
+  const ss = total % 60;
+  return hh > 0
+    ? `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
+    : `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+};
+const fmtBytes = b => {
+  if (b == null || !isFinite(b)) return '—';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  return (b / 1048576).toFixed(1) + ' MB';
+};
+const parseWibDateTime = (dateStr, timeStr) => {
+  const d = String(dateStr || '').trim();
+  const t = String(timeStr || '').trim();
+  if (!d && !t) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return NaN;
+  const m = t.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return NaN;
+  const hh = +m[1], mm = +m[2], ss = m[3] != null ? +m[3] : 0;
+  if (hh > 23 || mm > 59 || ss > 59) return NaN;
+  const norm = `${d}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}+07:00`;
+  return Date.parse(norm);
+};
 const hours = h => {
   if (h == null || !isFinite(h)) return '—';
   const totalSec = Math.round(Math.abs(h) * 3600);
@@ -99,18 +369,43 @@ const signedHours = h => {
   if (totalSec === 0) return '0h 00m 00s';
   return (h > 0 ? '+' : '') + hours(h);
 };
-const elapsed = ms => [ms / 3600000, ms / 60000 % 60, ms / 1000 % 60].map(x => String(Math.floor(x)).padStart(2, '0')).join(':');
+const elapsed = ms => [ms / 3600000, ms / 60000 % 60, ms / 1000 % 60].map(x => String(Math.floor(Math.max(0, x))).padStart(2, '0')).join(':');
 const name = path => path.split('.').map((p, i, a) => (state.cats[a.slice(0, i + 1).join('.')] || {}).label || p).join(' › ');
-const liveCats = () => Object.values(state.cats).filter(c => !c.archived &&
-  !(c.path.includes('.') && (state.cats[c.path.split('.')[0]] || {}).archived)).map(c => c.path).sort();
+const liveCats = () => {
+  const raw = Object.values(state.cats).filter(c => !c.archived &&
+    !(c.path.includes('.') && (state.cats[c.path.split('.')[0]] || {}).archived)).map(c => c.path);
+  return orderedPaths(raw, state.catOrders);
+};
+const siblingsOf = (path, list) => {
+  const idx = path.lastIndexOf('.');
+  const parent = idx < 0 ? '' : path.slice(0, idx);
+  return list.filter(p => {
+    const i = p.lastIndexOf('.');
+    return (i < 0 ? '' : p.slice(0, i)) === parent;
+  });
+};
 const keyName = key => key.startsWith('combo:') ? (state.combos[key.slice(6)] || {}).name || key : name(key);
 const options = (list, label) => list.map(v => `<option value="${esc(v)}">${esc(label ? label(v) : v)}</option>`).join('');
 const liveStopRules = () => Object.values(state.stopRules || {}).filter(r => !r.archived);
+const liveAlarms = () => Object.values(state.alarms || {}).filter(a => !a.archived);
 const rulesForStop = cat => liveStopRules().filter(r => r.autoOnStop && r.cat === cat);
+const alarmsForEvent = (triggerOn, cat) => liveAlarms().filter(a => a.triggerOn === triggerOn && (a.cat === '*' || (a.cat && matches(cat, a.cat))));
+const alarmSummary = a => {
+  const parts = [fmtDurShort(a.durationSec)];
+  if (a.triggerOn === 'start') parts.push('on start ' + (a.cat === '*' ? 'any' : name(a.cat)));
+  else if (a.triggerOn === 'stop') parts.push('on stop ' + (a.cat === '*' ? 'any' : name(a.cat)));
+  else parts.push('manual / rule');
+  if (a.sound) parts.push('sound');
+  if (a.vibrate) parts.push('vibrate');
+  return parts.join(' · ');
+};
 const ruleSummary = r => {
   const parts = [];
   if (r.stopCats.length) parts.push('■ ' + r.stopCats.map(name).join(', '));
   if (r.startCats.length) parts.push('▶ ' + r.startCats.map(name).join(', '));
+  if (r.alarmId && state.alarms[r.alarmId] && !state.alarms[r.alarmId].archived) {
+    parts.push('⏰ ' + (state.alarms[r.alarmId].name || fmtDurShort(state.alarms[r.alarmId].durationSec)));
+  }
   return parts.join(' · ') || 'no actions';
 };
 const weightsSummary = w => {
@@ -141,10 +436,15 @@ async function tap(action, cat) {
   const undo = () => record('void', '', { ref: e.id });
   if (s === 'ignored_already_running') toast(`⚠ ${name(cat)} is already running. Tap recorded anyway.`);
   else if (s === 'ignored_not_running') toast(`⚠ Nothing to stop. Tap recorded anyway.`, 'Start it', () => tap('start', cat));
-  else toast(`${action === 'start' ? '▶' : '■'} ${name(cat)} ${action === 'start' ? 'started' : 'stopped'}`, 'Undo', undo);
+  else {
+    const fired = alarmsForEvent(action, cat);
+    fired.forEach(a => launchAlarm(a));
+    const extra = fired.length ? ` · ⏰ ${fired.map(a => a.name || fmtDurShort(a.durationSec)).join(', ')}` : '';
+    toast(`${action === 'start' ? '▶' : '■'} ${name(cat)} ${action === 'start' ? 'started' : 'stopped'}${extra}`, 'Undo', undo);
+  }
 }
 
-// Run stop + configured auto-triggered stop/start timers without cascading loops.
+// Run stop + configured auto-triggered stop/start timers & alarms without cascading loops.
 async function stopWithRules(cat, explicitRules) {
   const matched = explicitRules || rulesForStop(cat);
   if (!matched.length) return tap('stop', cat);
@@ -194,6 +494,25 @@ async function stopWithRules(cat, explicitRules) {
     msgs.push(`▶ ${name(c)}`);
   }
 
+  // Trigger linked rule alarms + direct stop-trigger alarms for cat (deduped).
+  const firedIds = new Set();
+  matched.forEach(r => {
+    if (r.alarmId && state.alarms[r.alarmId] && !state.alarms[r.alarmId].archived && !firedIds.has(r.alarmId)) {
+      firedIds.add(r.alarmId);
+      const a = state.alarms[r.alarmId];
+      launchAlarm(a);
+      msgs.push(`⏰ ${a.name || fmtDurShort(a.durationSec)}`);
+    }
+  });
+  if (cat !== '*') {
+    alarmsForEvent('stop', cat).forEach(a => {
+      if (firedIds.has(a.id)) return;
+      firedIds.add(a.id);
+      launchAlarm(a);
+      msgs.push(`⏰ ${a.name || fmtDurShort(a.durationSec)}`);
+    });
+  }
+
   refresh(); sync();
   const label = msgs.join(' · ') + (notes.length ? ` (${notes.join(', ')})` : '');
   if (created.length) toast(label, 'Undo', () => undoBatch(created));
@@ -219,6 +538,22 @@ function paceDeltaText(pace, base) {
   if (diff > SEC_EPS) return { text: `+${hours(diff)}/day-eq vs plan (catch up)`, cls: 'warnText' };
   if (diff < -SEC_EPS) return { text: `${hours(diff)}/day-eq vs plan (ahead)`, cls: 'okText' };
   return { text: 'on plan', cls: 'okText' };
+}
+
+function statusPill(r, s) {
+  if (s.isPast) {
+    return r.left > SEC_EPS
+      ? { text: 'short', cls: 'bad' }
+      : { text: 'met', cls: 'ok' };
+  }
+  if (r.left <= SEC_EPS && (r.target + r.carry) > 0) return { text: 'met', cls: 'ok' };
+  if (s.isThisWeek && r.startPacePerUnit != null && r.basePerUnit != null) {
+    const diff = r.startPacePerUnit - r.basePerUnit;
+    if (diff > SEC_EPS) return { text: 'behind', cls: 'warn' };
+    if (diff < -SEC_EPS) return { text: 'ahead', cls: 'ok' };
+    return { text: 'on plan', cls: 'ok' };
+  }
+  return { text: r.kind, cls: '' };
 }
 
 function priorVarText(v) {
@@ -278,6 +613,7 @@ function dayTable(r, key) {
 const screens = {
   Home() {
     const rules = liveStopRules();
+    const alarmDefs = liveAlarms();
     const runningList = Object.values(state.running);
     const running = runningList.map(r => {
       const auto = rulesForStop(r.cat);
@@ -302,6 +638,28 @@ const screens = {
       `<button class="small" data-do="runRule" data-id="${esc(q.id)}">${esc(q.name || 'Stop all · ' + ruleSummary(q))}</button>`
     ).join('') : '';
 
+    const activeAlarmsHtml = activeAlarms.map(a => {
+      const remMs = a.endsAt - Date.now();
+      const total = Math.max(1000, a.durationSec * 1000);
+      const pct = a.ringing ? 100 : Math.min(100, Math.max(0, (total - remMs) / total * 100));
+      return `<div class="card alarm-card${a.ringing ? ' ringing' : ''}">
+        <div class="row">
+          <div><b>${a.ringing ? '🔔 ' : '⏰ '}${esc(a.name)}</b><div class="mute">${a.snoozeCount ? `snoozed ${a.snoozeCount}×` : `target ${fmtDurShort(a.durationSec)}`}</div></div>
+          <span class="clock num" data-alarm-rem="${esc(a.instanceId)}">${a.ringing ? 'RINGING +' + fmtCountdown(Date.now() - a.endsAt) : fmtCountdown(Math.max(0, remMs))}</span>
+        </div>
+        <div class="bar alarm-bar"><i data-alarm-bar="${esc(a.instanceId)}" style="width:${pct}%"></i></div>
+        <div class="btn-row">
+          <button class="small" data-do="snoozeAlarm" data-id="${esc(a.instanceId)}">Snooze ${fmtDurShort(a.snoozeSec)}</button>
+          <button class="small" data-do="extendAlarm" data-id="${esc(a.instanceId)}" data-sec="60">+1m</button>
+          <button class="small${a.ringing ? ' danger' : ''}" data-do="dismissAlarm" data-id="${esc(a.instanceId)}">${a.ringing ? 'Dismiss' : 'Cancel'}</button>
+        </div>
+      </div>`;
+    }).join('');
+    const alarmStartBtns = alarmDefs.map(a =>
+      `<button class="small" data-do="startAlarm" data-id="${esc(a.id)}">⏰ ${esc(a.name || fmtDurShort(a.durationSec))} (${fmtDurShort(a.durationSec)})</button>`
+    ).join('');
+    const quickAlarmOpen = openDetails.has('home-quick-alarm') ? ' open' : '';
+
     const all = liveCats(), tops = [...new Set(all.map(c => c.split('.')[0]))];
     const buttons = tops.map(c => `<button data-do="pick" data-cat="${esc(c)}">${esc(name(c))}${all.some(x => x.startsWith(c + '.')) ? ' ▸' : ''}</button>`).join('');
     const recent = [...new Set(state.sessions.filter(s => !s.imported && s.cat.includes('.') && all.includes(s.cat))
@@ -312,17 +670,42 @@ const screens = {
       <span class="${state.status[e.id] === 'ok' ? 'mute' : 'warnText'}">${e.pending ? '⏳ ' : '✓ '}${state.status[e.id] === 'ok' ? '' : esc(state.status[e.id].replace(/_/g, ' '))}</span></div>`).join('');
     return `<h2>Running</h2>${running || '<p class="mute">Nothing running.</p>'}
       ${stopAllBtns ? `<div class="btn-row" style="margin-bottom:8px">${stopAllBtns}</div>` : ''}
-      ${recent.length ? `<h2>Recent</h2><div class="row">${recent.map(c => `<button data-do="start" data-cat="${esc(c)}">${esc(name(c))}</button>`).join('')}</div>` : ''}
+      ${activeAlarmsHtml || alarmStartBtns ? `<h2>Alarms</h2>${activeAlarmsHtml}${alarmStartBtns ? `<div class="btn-row" style="margin-bottom:8px">${alarmStartBtns}</div>` : ''}` : `<h2>Alarms</h2>`}
+      <details class="card" style="margin-top:0;border-top:1px solid var(--line)" data-detail="home-quick-alarm"${quickAlarmOpen}>
+        <summary>Quick countdown alarm</summary>
+        <form data-form="quickAlarm" style="margin-top:8px">
+          <input name="name" placeholder="Label (optional)" maxlength="32" style="flex:1;min-width:120px">
+          <input name="minutes" type="number" step="any" min="0.1" max="1440" value="25" style="width:76px" required>
+          <span class="mute">min</span>
+          <button class="primary small">Start alarm</button>
+        </form>
+      </details>
+      ${recent.length ? `<h2>Recent</h2><div class="btn-row" style="margin-top:0">${recent.map(c => `<button data-do="start" data-cat="${esc(c)}">${esc(name(c))}</button>`).join('')}</div>` : ''}
       <h2>Start</h2>${buttons ? `<div class="grid">${buttons}</div>` : `<div class="card">No categories yet. If you have synced before on another device, set up sync in Settings first.
       <p><button class="primary" data-do="defaults">Add my usual categories</button></p></div>`}
       <h2>Today's taps</h2><div class="card">${log || '<span class="mute">None.</span>'}</div>`;
   },
   History() {
+    const all = liveCats();
+    const filtered = state.sessions
+      .filter(s => !historyCat || matches(s.cat, historyCat))
+      .sort((a, b) => b.start - a.start);
+    const shown = filtered.slice(0, historyLimit);
     const days = {};
-    state.sessions.slice().sort((a, b) => b.start - a.start).slice(0, 150).forEach(s => (days[dateOf(s.start)] = days[dateOf(s.start)] || []).push(s));
-    return Object.entries(days).map(([d, list]) => `<h2>${d}</h2>` + list.map(s => `<div class="card row">
+    shown.forEach(s => (days[dateOf(s.start)] = days[dateOf(s.start)] || []).push(s));
+    const filterBar = `<div class="row" style="margin-top:14px">
+      <select id="hist-filter" style="flex:1">
+        <option value="">All categories (${state.sessions.length})</option>
+        ${all.map(c => `<option value="${esc(c)}"${historyCat === c ? ' selected' : ''}>${esc(name(c))}</option>`).join('')}
+      </select>
+    </div>`;
+    const listHtml = Object.entries(days).map(([d, list]) => `<h2>${d}</h2>` + list.map(s => `<div class="card row">
       <div><b>${esc(name(s.cat))}</b>${s.mult < 0 ? ' (subtracts)' : ''}<div class="mute num">${clock(s.start)}–${s.end == null ? 'running' : clock(s.end)} · ${hours(((s.end == null ? Date.now() : s.end) - s.start) / 3600000)}</div></div>
-      <button data-do="edit" data-id="${esc(s.id)}">Edit</button></div>`).join('')).join('') || '<p class="mute">No sessions yet.</p>';
+      <button data-do="edit" data-id="${esc(s.id)}">Edit</button></div>`).join('')).join('');
+    const moreBtn = filtered.length > shown.length
+      ? `<p><button data-do="moreHistory" style="width:100%">Show more (${filtered.length - shown.length} older)</button></p>`
+      : '';
+    return filterBar + (listHtml || '<p class="mute" style="margin-top:12px">No sessions match.</p>') + moreBtn;
   },
   Summary() {
     const now = Date.now(), week = weekOf(now) + weekShift * 7;
@@ -332,21 +715,34 @@ const screens = {
     const trend = items => {
       const v = Array.from({ length: 12 }, (_, i) => Math.max(0, hoursInWeek(s.intervals, items, week - (11 - i) * 7)));
       const max = Math.max(...v, 1);
-      return `<div class="spark" title="12 weeks">${v.map(h => `<i style="height:${h / max * 100}%" title="${hours(h)}"></i>`).join('')}</div>`;
+      return `<div class="mute" style="margin-top:8px">12-week trend</div><div class="spark" title="12 weeks">${v.map(h => `<i style="height:${h / max * 100}%" title="${hours(h)}"></i>`).join('')}</div>`;
     };
     const card = r => {
       const m = renderSummaryMetrics(r, s);
+      const pill = statusPill(r, s);
       const k = esc(r.key);
-      return `<div class="card">
-        <div class="row"><b>${esc(keyName(r.key))}</b><span class="mute">${r.kind}</span></div>
-        <div class="bar"><i data-live="${k}:bar" style="width:${m.pct}%"></i></div>
-        <div class="num"><span data-live="${k}:done">${hours(r.done)}</span> of ${hours(m.totalGoal)}${r.carry ? ` <span class="mute">(incl. ${hours(r.carry)} carried)</span>` : ''}</div>
-        <div class="num"><b data-live="${k}:left">${hours(r.left)}</b> left${leftDaysLabel}</div>
-        ${m.todayBlock}
-        ${dayTable(r, r.key)}
-        ${trend(r.items)}
-      </div>`;
+      const id = `sum:${r.key}`;
+      const isOpen = openDetails.has(id) ? ' open' : '';
+      return `<details class="card sum-card" data-detail="${esc(id)}"${isOpen}>
+        <summary>
+          <div class="row">
+            <b class="chev">${esc(keyName(r.key))}</b>
+            <span class="pill ${pill.cls}" data-live="${k}:pill">${esc(pill.text)}</span>
+          </div>
+          <div class="bar"><i data-live="${k}:bar" style="width:${m.pct}%"></i></div>
+          <div class="num" style="font-size:14px">
+            <span data-live="${k}:done">${hours(r.done)}</span> / ${hours(m.totalGoal)}${r.carry ? ` <span class="mute">(+${hours(r.carry)} carried)</span>` : ''}
+            · <b data-live="${k}:left">${hours(r.left)}</b> left
+          </div>
+        </summary>
+        <div class="sum-body">
+          ${m.todayBlock}
+          ${dayTable(r, r.key)}
+          ${trend(r.items)}
+        </div>
+      </details>`;
     };
+    const anyCollapsed = s.rows.some(r => !openDetails.has(`sum:${r.key}`));
     const from = dayStart(dayIndex(now)), bars = s.intervals.filter(v => v.mult > 0 && v.end > from && v.start < from + DAY_MS)
       .map(v => `<i style="left:${Math.max(0, v.start - from) / DAY_MS * 100}%;width:${(Math.min(v.end, from + DAY_MS) - Math.max(v.start, from)) / DAY_MS * 100}%" title="${esc(name(v.cat))} (${clock(v.start)}–${clock(v.end)})"></i>`).join('');
     return `<div class="row" style="margin-top:14px"><button data-do="week" data-n="-1">◀</button><b>Week of ${weekLabel(week)}</b><button data-do="week" data-n="1">▶</button></div>
@@ -359,6 +755,7 @@ const screens = {
         ${tMeta.todayBlock}
         ${dayTable(t, '__total__')}
       </div>
+      ${s.rows.length ? `<div class="row" style="margin:14px 0 8px"><h2 style="margin:0">Categories</h2><button class="small" data-do="${anyCollapsed ? 'expandAllSum' : 'collapseAllSum'}">${anyCollapsed ? 'Expand all' : 'Collapse all'}</button></div>` : ''}
       ${s.rows.map(card).join('') || '<p class="mute">No targets for this week. Add them under Plan.</p>'}
       <h2>Today, 00–24</h2><div class="timeline">${bars}</div>`;
   },
@@ -367,15 +764,27 @@ const screens = {
     const week = weekOf(Date.now());
     const combos = Object.values(state.combos).filter(c => !c.archived);
     const rules = liveStopRules();
+    const alarmDefs = liveAlarms();
     const keys = all.concat(combos.map(c => 'combo:' + c.id));
     const curW = weightsFor(state.weights, week);
     const wSum = curW.reduce((a, b) => a + b, 0);
     const targets = keys.filter(k => targetFor(state.targets[k], week) != null)
       .map(k => `<div class="row"><span>${esc(keyName(k))}</span><span class="num">${targetFor(state.targets[k], week)}h (${hours(targetFor(state.targets[k], week))}) / week</span></div>`).join('');
     return `<h2>Groups and subgroups</h2>
-      ${all.map(c => `<div class="card row" style="margin-left:${(c.split('.').length - 1) * 18}px"><span>${esc(name(c))}
-      <span class="mute">${state.cats[c].pausesWork ? '· pauses work ' : ''}${state.cats[c].carry ? '· carries over' : ''}</span></span>
-      <button data-do="cat" data-cat="${esc(c)}">Edit</button></div>`).join('')}
+      ${all.map(c => {
+        const sibs = siblingsOf(c, all);
+        const idx = sibs.indexOf(c);
+        const depth = c.split('.').length - 1;
+        return `<div class="card cat-row" style="margin-left:${depth * 18}px">
+          <span class="cat-main"><b>${esc(name(c))}</b>
+          <div class="mute">${esc(c)}${state.cats[c].pausesWork ? ' · pauses work' : ''}${state.cats[c].carry ? ' · carries over' : ''}</div></span>
+          <span class="cat-actions">
+            <button class="icon-btn" data-do="moveCatOrder" data-cat="${esc(c)}" data-dir="-1" title="Move up"${idx === 0 ? ' disabled' : ''}>↑</button>
+            <button class="icon-btn" data-do="moveCatOrder" data-cat="${esc(c)}" data-dir="1" title="Move down"${idx === sibs.length - 1 ? ' disabled' : ''}>↓</button>
+            <button class="small" data-do="cat" data-cat="${esc(c)}">Edit / Move</button>
+          </span>
+        </div>`;
+      }).join('')}
       <form data-form="cat" class="card"><input name="label" placeholder="New name" required maxlength="40">
       <select name="parent"><option value="">as a group</option>${options(all, c => 'under ' + name(c))}</select><button class="primary">Add</button></form>
       <h2>Day weights (Mon–Sun)</h2>
@@ -391,16 +800,44 @@ const screens = {
       <h2>Carried into this week</h2><form data-form="carry" class="card"><select name="key">${options(tops, name)}</select>
       <input name="hours" type="number" step="any" placeholder="hours" required><button>Override</button>
       <span class="mute">Use this for sick days, holidays or a starting balance.</span></form>
+      <h2>Countdown alarms</h2>
+      ${alarmDefs.map(a => `<div class="card row"><div><b>⏰ ${esc(a.name || fmtDurShort(a.durationSec))}</b>
+        <div class="mute">${esc(alarmSummary(a))} · snooze ${fmtDurShort(a.snoozeSec)}</div></div>
+        <div class="btn-row" style="margin-top:0">
+          <button class="small" data-do="startAlarm" data-id="${esc(a.id)}">Start</button>
+          <button class="small" data-do="editAlarm" data-id="${esc(a.id)}">Edit</button>
+          <button class="small" data-do="dropAlarm" data-id="${esc(a.id)}">Remove</button>
+        </div></div>`).join('')}
+      <form data-form="alarm" class="card">
+        <input name="name" placeholder="Alarm label (e.g. Focus sprint)" maxlength="40" required style="width:100%">
+        <label class="field" style="width:calc(50% - 4px)">Minutes<input name="minutes" type="number" min="0" max="1440" value="25" required></label>
+        <label class="field" style="width:calc(50% - 4px)">Seconds<input name="seconds" type="number" min="0" max="59" value="0" required></label>
+        <label class="field" style="width:calc(50% - 4px)">Snooze (min)<input name="snoozeMin" type="number" step="any" min="0.5" max="120" value="5" required></label>
+        <label class="field" style="width:calc(50% - 4px)">Auto-fire<select name="triggerOn">
+          <option value="manual">Manual / Stop rule only</option>
+          <option value="start">When starting timer</option>
+          <option value="stop">When stopping timer</option>
+        </select></label>
+        <label class="field">Matching timer (if Auto-fire)<select name="cat"><option value="*">Any timer (*)</option>${options(all, name)}</select></label>
+        <label class="chk"><input type="checkbox" name="sound" checked> Sound chime</label>
+        <label class="chk"><input type="checkbox" name="vibrate" checked> Vibrate</label>
+        <div class="btn-row" style="width:100%">
+          <button class="primary">Add alarm</button>
+          <button type="button" class="small" data-do="testSound">Test sound</button>
+          ${'Notification' in window && Notification.permission !== 'granted' ? '<button type="button" class="small" data-do="reqNotify">Enable notifications</button>' : ''}
+        </div>
+      </form>
       <h2>Stop triggers</h2>
       ${rules.map(r => `<div class="card row"><div><b>${esc(r.name || (r.cat === '*' ? 'Stop all' : name(r.cat)))}</b>
-        <div class="mute">On stop <b>${esc(r.cat === '*' ? 'all running' : name(r.cat))}</b> → ${esc(ruleSummary(r))}
-        ${r.autoOnStop ? ' · auto on Stop' : ''}${r.showButton ? ' · quick button' : ''}</div></div>
-        <div class="btn-row"><button data-do="editRule" data-id="${esc(r.id)}">Edit</button><button data-do="dropRule" data-id="${esc(r.id)}">Remove</button></div></div>`).join('')}
+      <div class="mute">On stop <b>${esc(r.cat === '*' ? 'all running' : name(r.cat))}</b> → ${esc(ruleSummary(r))}
+      ${r.autoOnStop ? ' · auto on Stop' : ''}${r.showButton ? ' · quick button' : ''}</div></div>
+      <div class="btn-row" style="margin-top:0"><button class="small" data-do="editRule" data-id="${esc(r.id)}">Edit</button><button class="small" data-do="dropRule" data-id="${esc(r.id)}">Remove</button></div></div>`).join('')}
       <form data-form="stopRule" class="card">
         <input name="name" placeholder="Label (optional)" maxlength="40" style="width:100%">
         <label style="width:100%">When stopping <select name="cat"><option value="*">All running timers (*)</option>${options(all, name)}</select></label>
         <div style="width:100%"><div class="mute">Also stop:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="stopCats" value="${esc(c)}"> ${esc(name(c))}</label>`).join('')}</div>
         <div style="width:100%"><div class="mute">Auto-start:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="startCats" value="${esc(c)}"> ${esc(name(c))}</label>`).join('')}</div>
+        <label class="field">Start alarm<select name="alarmId"><option value="">None</option>${alarmDefs.map(a => `<option value="${esc(a.id)}">${esc(a.name || fmtDurShort(a.durationSec))} (${fmtDurShort(a.durationSec)})</option>`).join('')}</select></label>
         <label class="chk"><input type="checkbox" name="autoOnStop" checked> Auto-run on regular Stop button</label>
         <label class="chk"><input type="checkbox" name="showButton" checked> Show quick button on Home</label>
         <button class="primary">Add trigger</button>
@@ -414,13 +851,44 @@ const screens = {
       <button class="primary">Create</button></form>`;
   },
   Settings() {
+    const pStatus = storageInfo.persisted === true
+      ? '<span class="okText">Persistent storage granted (protected from routine eviction)</span>'
+      : storageInfo.persisted === false
+        ? '<span class="warnText">Best-effort storage (browser may evict if disk is low)</span>'
+        : '<span class="mute">Status unknown on this browser</span>';
+    const estLine = storageInfo.usage != null
+      ? `<div class="mute">Used: ${fmtBytes(storageInfo.usage)}${storageInfo.quota ? ' of ' + fmtBytes(storageInfo.quota) : ''}</div>`
+      : '';
     return `<h2>Sync</h2><form data-form="settings" class="card">
       <input name="url" type="url" placeholder="Apps Script web app URL" value="${esc(conf('url'))}" style="width:100%">
       <input name="key" type="password" placeholder="Secret key" value="${esc(conf('key'))}">
       <input name="device" placeholder="Device name (iphone, mac…)" value="${esc(conf('device'))}" maxlength="20">
       <button class="primary">Save</button></form>
-      <p class="mute">${events.length} events on this device, ${events.filter(e => e.pending).length} waiting.</p>
-      <button data-do="export">Export data (JSON)</button>`;
+      <h2>Storage protection</h2>
+      <div class="card">
+        <div>${pStatus}</div>
+        ${estLine}
+        <div class="btn-row">
+          <button data-do="reqPersist">Request persistent storage</button>
+        </div>
+        <p class="mute" style="margin:8px 0 0">On iPhone/Safari, installing to the Home Screen and syncing regularly protects your history from browser cleanup.</p>
+      </div>
+      <h2>Backup &amp; restore (JSON)</h2>
+      <div class="card">
+        <p class="mute" style="margin:0 0 8px">${events.length} events on this device, ${events.filter(e => e.pending).length} waiting to sync.</p>
+        <div class="btn-row" style="margin-top:0">
+          <button class="primary" data-do="export">Export backup (JSON)</button>
+        </div>
+        <form data-form="restore" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+          <label class="field">Restore from JSON file<input name="file" type="file" accept="application/json,.json" required></label>
+          <label class="field">Mode<select name="mode">
+            <option value="merge">Merge (add missing events, safe)</option>
+            <option value="replace">Replace all local events</option>
+          </select></label>
+          <button class="small">Restore backup</button>
+          <span class="mute">Accepts v3 backup JSON and legacy event-array exports. Secret sync key is never included in backups.</span>
+        </form>
+      </div>`;
   },
 };
 
@@ -455,6 +923,11 @@ function updateSummaryLive() {
     const p = paceDeltaText(r.startPacePerUnit, r.basePerUnit);
     const spd = document.querySelector(`[data-live="${key}:spd"]`);
     if (spd) { spd.textContent = ` · ${p.text}`; spd.className = p.cls; }
+    if (key !== '__total__') {
+      const pill = statusPill(r, s);
+      const pel = document.querySelector(`[data-live="${key}:pill"]`);
+      if (pel) { pel.textContent = pill.text; pel.className = `pill ${pill.cls}`; }
+    }
     if (s.weightAfterToday > 0) set(key, 'next', `${hours(r.nextPacePerUnit)}/eq`);
     r.byDay.forEach(d => {
       set(key, `d${d.wd}a`, hours(d.actual));
@@ -471,19 +944,34 @@ function updateSummaryLive() {
 
 function refresh() {
   state = derive(events);
-  // don't wipe a form that is being typed into
   if (!(document.activeElement && document.activeElement.closest('#view form'))) render();
   paintSync();
+  paintRingBanner();
 }
 function render() {
   $('#view').innerHTML = screens[tab]();
   $('#nav').innerHTML = Object.keys(screens).map(t => `<button data-tab="${t}" class="${t === tab ? 'on' : ''}">${t}</button>`).join('');
+  updateAlarmsLive();
 }
 
 function dialog(html) {
   const d = $('#dialog');
-  d.innerHTML = html + '<p><button data-do="close">Close</button></p>';
+  d.innerHTML = html + '<p style="margin-bottom:0"><button data-do="close">Close</button></p>';
   d.showModal();
+}
+
+function updateEditSessionPreview() {
+  const f = document.querySelector('form[data-form="editSession"]');
+  const el = document.querySelector('#edit-dur-preview');
+  if (!f || !el) return;
+  const s = parseWibDateTime(f.startDate.value, f.startTime.value);
+  const e = parseWibDateTime(f.endDate.value, f.endTime.value);
+  if (!isFinite(s) || s == null) { el.textContent = 'Invalid start'; el.className = 'badText num'; return; }
+  if (e != null && !isFinite(e)) { el.textContent = 'Invalid end'; el.className = 'badText num'; return; }
+  if (e != null && e < s) { el.textContent = 'End is before start'; el.className = 'badText num'; return; }
+  const dur = ((e == null ? Date.now() : e) - s) / 3600000;
+  el.textContent = `Duration: ${hours(dur)}${e == null ? ' (running)' : ''}`;
+  el.className = 'mute num';
 }
 
 const actions = {
@@ -499,30 +987,115 @@ const actions = {
     if (!subs.length) return tap('start', c);
     dialog([c, ...subs].map(x => `<button data-do="start" data-cat="${esc(x)}" style="width:100%">${esc(name(x))}</button>`).join(''));
   },
-  close: () => {},
+  startAlarm: b => {
+    unlockAudio();
+    const a = state.alarms[b.dataset.id];
+    if (a && !a.archived) {
+      launchAlarm(a, { allowDuplicate: true });
+      toast(`⏰ Started ${a.name || fmtDurShort(a.durationSec)} (${fmtDurShort(a.durationSec)})`);
+    }
+  },
+  snoozeAlarm: b => snoozeAlarm(b.dataset.id),
+  extendAlarm: b => extendAlarm(b.dataset.id, +b.dataset.sec || 60),
+  dismissAlarm: b => dismissAlarm(b.dataset.id),
+  testSound: () => { unlockAudio(); playChime(); triggerVibrate(); toast('Chime played.'); },
+  reqNotify: async () => {
+    try {
+      const p = await Notification.requestPermission();
+      toast('Notifications: ' + p);
+      render();
+    } catch (_) { toast('Notifications not supported here.'); }
+  },
+  close: () => { pendingRestore = null; },
   week: b => { weekShift += +b.dataset.n; render(); },
+  expandAllSum: () => {
+    if (summaryCache) summaryCache.full.rows.forEach(r => openDetails.add(`sum:${r.key}`));
+    render();
+  },
+  collapseAllSum: () => {
+    if (summaryCache) summaryCache.full.rows.forEach(r => openDetails.delete(`sum:${r.key}`));
+    render();
+  },
+  moreHistory: () => { historyLimit += 150; render(); },
   defaults: async () => {
     for (const c of DEFAULTS) await record('cat', c, { pausesWork: c !== 'work', carry: c === 'work' || c === 'cari-kerja' }, { batch: true });
     refresh(); sync();
   },
-  resetWeights: () => { if (document.activeElement) document.activeElement.blur(); return record('weights', '', { week: weekOf(Date.now()), weights: DEFAULT_WEIGHTS.slice() }); },
+  resetWeights: () => {
+    if (document.activeElement) document.activeElement.blur();
+    return record('weights', '', { week: weekOf(Date.now()), weights: DEFAULT_WEIGHTS.slice() });
+  },
+  moveCatOrder: b => {
+    const target = b.dataset.cat, dir = +b.dataset.dir;
+    const all = liveCats();
+    const sibs = siblingsOf(target, all);
+    const i = sibs.indexOf(target), j = i + dir;
+    if (i < 0 || j < 0 || j >= sibs.length) return;
+    const swapped = sibs.slice();
+    const tmp = swapped[i]; swapped[i] = swapped[j]; swapped[j] = tmp;
+    const orders = {};
+    swapped.forEach((p, idx) => { orders[p] = idx * 10; });
+    record('cat_order', '', { orders });
+  },
   cat: b => {
     const c = state.cats[b.dataset.cat];
-    dialog(`<form data-form="editCat" data-cat="${esc(c.path)}"><input name="label" value="${esc(c.label || c.path.split('.').pop())}" maxlength="40" required>
-      <label class="chk"><input type="checkbox" name="pausesWork" ${c.pausesWork ? 'checked' : ''}> Pauses work (weekdays 09–18)</label>
-      ${c.path.includes('.') ? '' : `<label class="chk"><input type="checkbox" name="carry" ${c.carry ? 'checked' : ''}> Carry unfinished hours over</label>`}
-      <label class="chk"><input type="checkbox" name="archived"> Archive (history is kept)</label><button class="primary">Save</button></form>`);
+    if (!c) return;
+    const dot = c.path.lastIndexOf('.');
+    const curParent = dot < 0 ? '' : c.path.slice(0, dot);
+    const curSlug = dot < 0 ? c.path : c.path.slice(dot + 1);
+    const validParents = liveCats().filter(p => !matches(p, c.path));
+    dialog(`<b>Edit / Move category</b>
+      <form data-form="editCat" data-cat="${esc(c.path)}" style="margin-top:8px">
+        <label class="field">Label<input name="label" value="${esc(c.label || curSlug)}" maxlength="40" required></label>
+        <label class="field">Parent group (moving migrates history, targets &amp; rules)<select name="parent">
+          <option value=""${curParent === '' ? ' selected' : ''}>Top level (group)</option>
+          ${validParents.map(p => `<option value="${esc(p)}"${p === curParent ? ' selected' : ''}>under ${esc(name(p))}</option>`).join('')}
+        </select></label>
+        <label class="field">Slug / ID path segment<input name="slug" value="${esc(curSlug)}" maxlength="40" pattern="[a-z0-9-]+" required></label>
+        <label class="chk"><input type="checkbox" name="pausesWork"${c.pausesWork ? ' checked' : ''}> Pauses work (weekdays 09–18)</label>
+        <label class="chk" id="cat-carry-wrap"${curParent ? ' style="display:none"' : ''}><input type="checkbox" name="carry"${c.carry ? ' checked' : ''}> Carry unfinished hours over</label>
+        <label class="chk"><input type="checkbox" name="archived"> Archive (history is kept)</label>
+        <button class="primary">Save</button>
+      </form>
+      <div class="mute" style="margin-top:6px">If you move or rename the path slug, paste updated <code>logic.js</code> into Apps Script <code>Logic.gs</code> so the Sheet summary matches.</div>`);
+  },
+  editAlarm: b => {
+    const a = state.alarms[b.dataset.id];
+    if (!a) return;
+    const all = liveCats();
+    const mins = Math.floor(a.durationSec / 60), secs = a.durationSec % 60;
+    dialog(`<b>Edit alarm</b><form data-form="editAlarm" data-id="${esc(a.id)}" style="margin-top:8px">
+      <input name="name" value="${esc(a.name)}" placeholder="Alarm label" maxlength="40" required style="width:100%">
+      <label class="field" style="width:calc(50% - 4px)">Minutes<input name="minutes" type="number" min="0" max="1440" value="${mins}" required></label>
+      <label class="field" style="width:calc(50% - 4px)">Seconds<input name="seconds" type="number" min="0" max="59" value="${secs}" required></label>
+      <label class="field" style="width:calc(50% - 4px)">Snooze (min)<input name="snoozeMin" type="number" step="any" min="0.5" max="120" value="${Number((a.snoozeSec / 60).toFixed(2))}" required></label>
+      <label class="field" style="width:calc(50% - 4px)">Auto-fire<select name="triggerOn">
+        <option value="manual"${a.triggerOn === 'manual' ? ' selected' : ''}>Manual / Stop rule only</option>
+        <option value="start"${a.triggerOn === 'start' ? ' selected' : ''}>When starting timer</option>
+        <option value="stop"${a.triggerOn === 'stop' ? ' selected' : ''}>When stopping timer</option>
+      </select></label>
+      <label class="field">Matching timer<select name="cat"><option value="*"${a.cat === '*' ? ' selected' : ''}>Any timer (*)</option>
+      ${all.map(c => `<option value="${esc(c)}"${a.cat === c ? ' selected' : ''}>${esc(name(c))}</option>`).join('')}</select></label>
+      <label class="chk"><input type="checkbox" name="sound"${a.sound ? ' checked' : ''}> Sound chime</label>
+      <label class="chk"><input type="checkbox" name="vibrate"${a.vibrate ? ' checked' : ''}> Vibrate</label>
+      <button class="primary">Save</button></form>`);
+  },
+  dropAlarm: b => {
+    const a = state.alarms[b.dataset.id];
+    if (a) record('alarm', '', Object.assign({}, a, { archived: true }));
   },
   editRule: b => {
     const r = state.stopRules[b.dataset.id];
     if (!r) return;
     const all = liveCats();
-    dialog(`<b>Edit stop trigger</b><form data-form="editStopRule" data-id="${esc(r.id)}">
+    const alarmDefs = liveAlarms();
+    dialog(`<b>Edit stop trigger</b><form data-form="editStopRule" data-id="${esc(r.id)}" style="margin-top:8px">
       <input name="name" value="${esc(r.name)}" placeholder="Label (optional)" maxlength="40" style="width:100%">
       <label style="width:100%">When stopping <select name="cat"><option value="*"${r.cat === '*' ? ' selected' : ''}>All running timers (*)</option>
       ${all.map(c => `<option value="${esc(c)}"${r.cat === c ? ' selected' : ''}>${esc(name(c))}</option>`).join('')}</select></label>
       <div style="width:100%"><div class="mute">Also stop:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="stopCats" value="${esc(c)}"${r.stopCats.includes(c) ? ' checked' : ''}> ${esc(name(c))}</label>`).join('')}</div>
       <div style="width:100%"><div class="mute">Auto-start:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="startCats" value="${esc(c)}"${r.startCats.includes(c) ? ' checked' : ''}> ${esc(name(c))}</label>`).join('')}</div>
+      <label class="field">Start alarm<select name="alarmId"><option value="">None</option>${alarmDefs.map(a => `<option value="${esc(a.id)}"${r.alarmId === a.id ? ' selected' : ''}>${esc(a.name || fmtDurShort(a.durationSec))} (${fmtDurShort(a.durationSec)})</option>`).join('')}</select></label>
       <label class="chk"><input type="checkbox" name="autoOnStop"${r.autoOnStop ? ' checked' : ''}> Auto-run on regular Stop button</label>
       <label class="chk"><input type="checkbox" name="showButton"${r.showButton ? ' checked' : ''}> Show quick button on Home</label>
       <button class="primary">Save</button></form>`);
@@ -534,18 +1107,100 @@ const actions = {
   dropCombo: b => record('combo', '', Object.assign({}, state.combos[b.dataset.id], { archived: true })),
   edit: b => {
     const s = state.sessions.find(x => x.id === b.dataset.id);
-    dialog(`<b>${esc(name(s.cat))}</b><form data-form="editSession" data-id="${esc(s.id)}">
-      <label>Start <input type="datetime-local" step="1" name="start" value="${inputTime(s.start)}" required></label>
-      <label>End <input type="datetime-local" step="1" name="end" value="${s.end == null ? '' : inputTime(s.end)}"></label>
-      <button class="primary">Save</button> <button name="del" value="1">Delete session</button></form>`);
+    if (!s) return;
+    dialog(`<b>${esc(name(s.cat))}</b>
+      <form data-form="editSession" data-id="${esc(s.id)}" style="margin-top:8px">
+        <div class="mute" style="width:100%">Start (Asia/Jakarta, HH:MM:SS)</div>
+        <div class="split-dt">
+          <input name="startDate" type="date" value="${dateOf(s.start)}" required>
+          <input name="startTime" type="text" inputmode="numeric" placeholder="HH:MM:SS" value="${clock(s.start)}" required>
+        </div>
+        <div class="btn-row" style="margin-top:0;width:100%">
+          <button type="button" class="small" data-fill-now="start">Set start to now</button>
+        </div>
+        <div class="mute" style="width:100%;margin-top:6px">End (leave empty if still running)</div>
+        <div class="split-dt">
+          <input name="endDate" type="date" value="${s.end == null ? '' : dateOf(s.end)}">
+          <input name="endTime" type="text" inputmode="numeric" placeholder="HH:MM:SS" value="${s.end == null ? '' : clock(s.end)}">
+        </div>
+        <div class="btn-row" style="margin-top:0;width:100%">
+          <button type="button" class="small" data-fill-now="end">Set end to now</button>
+          <button type="button" class="small" data-clear-end="1">Clear (running)</button>
+        </div>
+        <div id="edit-dur-preview" class="mute num" style="width:100%;margin-top:4px">Duration: ${hours(((s.end == null ? Date.now() : s.end) - s.start) / 3600000)}${s.end == null ? ' (running)' : ''}</div>
+        <div class="btn-row" style="width:100%">
+          <button class="primary">Save</button>
+          <button class="danger" name="del" value="1" formnovalidate>Delete session</button>
+        </div>
+      </form>`);
+  },
+  reqPersist: async () => {
+    try {
+      if (navigator.storage && navigator.storage.persist) {
+        const ok = await navigator.storage.persist();
+        await checkStorageStatus();
+        render();
+        toast(ok ? 'Persistent storage granted.' : 'Browser kept best-effort storage.');
+      } else {
+        toast('Persistent storage API unavailable.');
+      }
+    } catch (err) { toast('Error: ' + err.message); }
   },
   export: () => {
+    const payload = {
+      format: 'time-tracker-backup',
+      version: 3,
+      exportedAt: Date.now(),
+      events: events.map(({ pending, ...e }) => e),
+      activeAlarms,
+      config: { device: conf('device') }
+    };
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(events)], { type: 'application/json' }));
-    a.download = 'tracker-events.json';
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    a.download = `time-tracker-backup-${dateOf(Date.now())}.json`;
     a.click();
+    toast(`Exported ${events.length} events.`);
   },
+  confirmRestore: async b => {
+    const data = pendingRestore;
+    pendingRestore = null;
+    if (!data) return;
+    if (data.mode === 'replace') {
+      const cleaned = data.events.map(e => conf('url') ? Object.assign({}, e, { pending: 1 }) : e);
+      await replaceAllEvents(cleaned);
+      events = cleaned;
+      if (conf('url')) { conf('cursor', 0); conf('lastSync', ''); }
+      if (Array.isArray(data.activeAlarms)) { activeAlarms = data.activeAlarms; saveActiveAlarms(); }
+      refresh(); sync();
+      toast(`Restored ${cleaned.length} events (replaced local data).`);
+    }
+  }
 };
+
+let pendingRestore = null;
+
+function validateEventsArray(arr) {
+  if (!Array.isArray(arr)) return null;
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    if (!raw || typeof raw !== 'object') return null;
+    if (typeof raw.id !== 'string' || !raw.id) return null;
+    if (typeof raw.ts !== 'number' || !isFinite(raw.ts)) return null;
+    if (typeof raw.action !== 'string' || !raw.action) return null;
+    if (seen.has(raw.id)) continue;
+    seen.add(raw.id);
+    out.push({
+      id: raw.id,
+      ts: raw.ts,
+      device: typeof raw.device === 'string' ? raw.device : 'backup',
+      action: raw.action,
+      cat: typeof raw.cat === 'string' ? raw.cat : '',
+      data: raw.data && typeof raw.data === 'object' ? raw.data : {}
+    });
+  }
+  return out;
+}
 
 const forms = {
   cat: (f, d) => {
@@ -555,7 +1210,32 @@ const forms = {
     if (state.cats[path] && !state.cats[path].archived) return toast('That name already exists.');
     return record('cat', path, { label: d.get('label').trim(), pausesWork: path.split('.')[0] !== 'work' });
   },
-  editCat: (f, d) => record('cat', f.dataset.cat, { label: d.get('label').trim(), pausesWork: d.has('pausesWork'), carry: d.has('carry'), archived: d.has('archived') }),
+  editCat: async (f, d) => {
+    const from = f.dataset.cat;
+    const label = d.get('label').trim();
+    const parent = (d.get('parent') || '').trim();
+    const slug = String(d.get('slug') || '').toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
+    if (!slug) return toast('Use lowercase letters, numbers, or dashes in slug.');
+    const to = parent ? `${parent}.${slug}` : slug;
+    const pausesWork = d.has('pausesWork');
+    const carry = parent ? false : d.has('carry');
+    const archived = d.has('archived');
+
+    if (to === from) {
+      return record('cat', from, { label, pausesWork, carry, archived });
+    }
+    if (matches(to, from)) return toast('Cannot move a category inside itself.');
+    if (state.cats[to] && !state.cats[to].archived) return toast(`"${to}" already exists.`);
+
+    const moveEv = await record('move_cat', '', { from, to, label, pausesWork, carry }, { batch: true });
+    const ids = [moveEv.id];
+    if (archived) {
+      const archEv = await record('cat', to, { label, pausesWork, carry, archived: true }, { batch: true });
+      ids.push(archEv.id);
+    }
+    refresh(); sync();
+    toast(`Moved ${from} → ${to}`, 'Undo', () => undoBatch(ids));
+  },
   weights: (f, d) => {
     const w = DAYS.map((_, i) => +d.get('w' + i));
     if (w.some(x => !isFinite(x) || x < 0)) return toast('Weights must be 0 or greater.');
@@ -565,44 +1245,134 @@ const forms = {
   target: (f, d) => d.get('key') && record('target', '', { key: d.get('key'), week: weekOf(Date.now()), hours: +d.get('hours') }),
   carry: (f, d) => d.get('key') && record('carry', '', { key: d.get('key'), week: weekOf(Date.now()), hours: +d.get('hours') }),
   combo: (f, d) => d.getAll('items').length ? record('combo', '', { id: newId(), name: d.get('name').trim(), items: d.getAll('items') }) : toast('Pick at least one item.'),
+  quickAlarm: (f, d) => {
+    unlockAudio();
+    const mins = +d.get('minutes');
+    if (!isFinite(mins) || mins <= 0) return toast('Enter minutes > 0.');
+    const lbl = d.get('name').trim() || `${Number(mins.toFixed(1))} min countdown`;
+    launchAlarm({ id: '', name: lbl, durationSec: Math.round(mins * 60), snoozeSec: 300, sound: true, vibrate: true }, { allowDuplicate: true });
+    toast(`⏰ Started ${lbl}`);
+  },
+  alarm: (f, d) => {
+    const mins = Math.max(0, Math.floor(+d.get('minutes') || 0));
+    const secs = Math.max(0, Math.floor(+d.get('seconds') || 0));
+    const durationSec = mins * 60 + secs;
+    if (durationSec <= 0) return toast('Duration must be at least 1 second.');
+    const snoozeSec = Math.max(10, Math.round((+d.get('snoozeMin') || 5) * 60));
+    return record('alarm', '', {
+      id: newId(),
+      name: d.get('name').trim(),
+      durationSec,
+      snoozeSec,
+      triggerOn: d.get('triggerOn') || 'manual',
+      cat: d.get('triggerOn') === 'manual' ? '' : (d.get('cat') || '*'),
+      sound: d.has('sound'),
+      vibrate: d.has('vibrate'),
+      archived: false
+    });
+  },
+  editAlarm: (f, d) => {
+    const mins = Math.max(0, Math.floor(+d.get('minutes') || 0));
+    const secs = Math.max(0, Math.floor(+d.get('seconds') || 0));
+    const durationSec = mins * 60 + secs;
+    if (durationSec <= 0) return toast('Duration must be at least 1 second.');
+    const snoozeSec = Math.max(10, Math.round((+d.get('snoozeMin') || 5) * 60));
+    return record('alarm', '', {
+      id: f.dataset.id,
+      name: d.get('name').trim(),
+      durationSec,
+      snoozeSec,
+      triggerOn: d.get('triggerOn') || 'manual',
+      cat: d.get('triggerOn') === 'manual' ? '' : (d.get('cat') || '*'),
+      sound: d.has('sound'),
+      vibrate: d.has('vibrate'),
+      archived: false
+    });
+  },
   stopRule: (f, d) => {
-    const stopCats = d.getAll('stopCats'), startCats = d.getAll('startCats');
-    if (!stopCats.length && !startCats.length) return toast('Pick at least one timer to start or stop.');
+    const stopCats = d.getAll('stopCats'), startCats = d.getAll('startCats'), alarmId = d.get('alarmId') || '';
+    if (!stopCats.length && !startCats.length && !alarmId) return toast('Pick at least one action or alarm.');
     return record('stop_rule', '', {
       id: newId(), name: d.get('name').trim(), cat: d.get('cat') || '*',
-      stopCats, startCats, autoOnStop: d.has('autoOnStop'), showButton: d.has('showButton'), archived: false
+      stopCats, startCats, alarmId, autoOnStop: d.has('autoOnStop'), showButton: d.has('showButton'), archived: false
     });
   },
   editStopRule: (f, d) => {
-    const stopCats = d.getAll('stopCats'), startCats = d.getAll('startCats');
-    if (!stopCats.length && !startCats.length) return toast('Pick at least one timer to start or stop.');
+    const stopCats = d.getAll('stopCats'), startCats = d.getAll('startCats'), alarmId = d.get('alarmId') || '';
+    if (!stopCats.length && !startCats.length && !alarmId) return toast('Pick at least one action or alarm.');
     return record('stop_rule', '', {
       id: f.dataset.id, name: d.get('name').trim(), cat: d.get('cat') || '*',
-      stopCats, startCats, autoOnStop: d.has('autoOnStop'), showButton: d.has('showButton'), archived: false
+      stopCats, startCats, alarmId, autoOnStop: d.has('autoOnStop'), showButton: d.has('showButton'), archived: false
     });
   },
-  editSession: (f, d, button) => {
+  editSession: async (f, d, button) => {
     const ref = f.dataset.id;
-    if (button && button.name === 'del') return record('edit', '', { ref, deleted: true });
-    const read = v => {
-      if (!v) return null;
-      const norm = v.length === 16 ? v + ':00' : v;
-      const ms = Date.parse(norm + '+07:00');
-      return isFinite(ms) ? ms : null;
-    };
-    const start = read(d.get('start')), end = read(d.get('end'));
-    if (start == null) return toast('Invalid start time.');
+    if (button && button.name === 'del') {
+      const e = await record('edit', '', { ref, deleted: true });
+      toast('Session deleted.', 'Undo', () => record('void', '', { ref: e.id }));
+      return;
+    }
+    const start = parseWibDateTime(d.get('startDate'), d.get('startTime'));
+    const end = parseWibDateTime(d.get('endDate'), d.get('endTime'));
+    if (start == null || !isFinite(start)) return toast('Invalid start date/time (use HH:MM:SS).');
+    if (end != null && !isFinite(end)) return toast('Invalid end date/time (use HH:MM:SS).');
     if (end != null && end < start) return toast('End is before start.');
-    return record('edit', '', { ref, start, end });
+    const e = await record('edit', '', { ref, start, end });
+    toast('Session updated.', 'Undo', () => record('void', '', { ref: e.id }));
   },
   settings: (f, d) => {
     if (d.get('url') !== conf('url')) { conf('cursor', 0); conf('lastSync', ''); }
     ['url', 'key', 'device'].forEach(k => conf(k, d.get(k).trim()));
     toast('Saved.'); sync();
   },
+  restore: async (f, d) => {
+    const file = d.get('file');
+    const mode = d.get('mode') || 'merge';
+    if (!file || !file.size || !file.text) return toast('Pick a backup JSON file.');
+    let parsed;
+    try { parsed = JSON.parse(await file.text()); }
+    catch (_) { return toast('Invalid JSON file.'); }
+    const rawEvents = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.events) ? parsed.events : null);
+    const valid = validateEventsArray(rawEvents);
+    if (!valid) return toast('Backup format not recognized.');
+    if (mode === 'replace') {
+      pendingRestore = { mode, events: valid, activeAlarms: parsed && parsed.activeAlarms };
+      dialog(`<b>Replace all local data?</b>
+        <p class="mute">This replaces <b>${events.length}</b> local events with <b>${valid.length}</b> events from the backup file.</p>
+        <div class="btn-row"><button class="danger" data-do="confirmRestore">Replace now</button></div>`);
+      return;
+    }
+    const existingIds = new Set(events.map(e => e.id));
+    const added = valid.filter(e => !existingIds.has(e.id)).map(e => conf('url') ? Object.assign({}, e, { pending: 1 }) : e);
+    if (!added.length) return toast('No new events found in backup.');
+    await save(added);
+    events = events.concat(added);
+    refresh(); sync();
+    toast(`Merged ${added.length} new event${added.length === 1 ? '' : 's'}.`);
+  },
 };
 
 document.addEventListener('click', e => {
+  unlockAudio();
+  const fillBtn = e.target.closest('[data-fill-now]');
+  if (fillBtn) {
+    const f = fillBtn.closest('form');
+    const now = Date.now();
+    if (fillBtn.dataset.fillNow === 'start') {
+      f.startDate.value = dateOf(now); f.startTime.value = clock(now);
+    } else {
+      f.endDate.value = dateOf(now); f.endTime.value = clock(now);
+    }
+    updateEditSessionPreview();
+    return;
+  }
+  const clrBtn = e.target.closest('[data-clear-end]');
+  if (clrBtn) {
+    const f = clrBtn.closest('form');
+    f.endDate.value = ''; f.endTime.value = '';
+    updateEditSessionPreview();
+    return;
+  }
   const b = e.target.closest('button');
   if (!b) return;
   if (b.id === 'sync') return sync();
@@ -611,6 +1381,21 @@ document.addEventListener('click', e => {
     if (b.closest('dialog')) $('#dialog').close();
     actions[b.dataset.do](b);
   }
+});
+document.addEventListener('change', e => {
+  if (e.target.id === 'hist-filter') {
+    historyCat = e.target.value;
+    historyLimit = 150;
+    render();
+  }
+  if (e.target.closest('form[data-form="editCat"]') && e.target.name === 'parent') {
+    const wrap = $('#cat-carry-wrap');
+    if (wrap) wrap.style.display = e.target.value ? 'none' : '';
+  }
+  if (e.target.closest('form[data-form="editSession"]')) updateEditSessionPreview();
+});
+document.addEventListener('input', e => {
+  if (e.target.closest('form[data-form="editSession"]')) updateEditSessionPreview();
 });
 document.addEventListener('toggle', e => {
   const det = e.target;
@@ -621,6 +1406,7 @@ document.addEventListener('toggle', e => {
 }, true);
 document.addEventListener('submit', e => {
   e.preventDefault();
+  unlockAudio();
   const f = e.target, d = new FormData(f);
   if (document.activeElement) document.activeElement.blur();
   if (f.closest('dialog')) $('#dialog').close();
@@ -630,15 +1416,20 @@ document.addEventListener('submit', e => {
 setInterval(() => {
   document.querySelectorAll('[data-since]').forEach(el => { el.textContent = elapsed(Date.now() - el.dataset.since); });
   updateSummaryLive();
+  checkAlarms();
 }, 1000);
 setInterval(sync, 60000);
 addEventListener('online', sync);
 addEventListener('offline', paintSync);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); sync(); } });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { refresh(); sync(); checkAlarms(); }
+});
 
-openDb().then(() => {
-  refresh(); sync();
-  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+activeAlarms = loadActiveAlarms();
+openDb().then(async () => {
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  await checkStorageStatus();
+  refresh(); sync(); checkAlarms();
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').then(reg => reg.addEventListener('updatefound', () => {
       const w = reg.installing;
