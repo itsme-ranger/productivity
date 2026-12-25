@@ -169,4 +169,65 @@ const edited = L.derive([a, ev('edit', '', '2026-12-14T21:00', { ref: a.id, end:
 assert(!edited.running.biz);
 assert.strictEqual(L.derive([a, b, ev('edit', '', '2026-12-14T21:00', { ref: a.id, deleted: true })]).sessions.length, 0);
 
+// edit with end: null clears end and reopens the session into state.running
+const reopened = L.derive([a, b, ev('edit', '', '2026-12-14T21:00', { ref: a.id, end: null })]);
+assert.strictEqual(reopened.sessions[0].end, null);
+assert(reopened.running.biz && reopened.running.biz.id === a.id);
+
+// pause_cfg: disabled turns off auto-break
+const pOff = run([
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: false, allHistory: true }),
+  ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
+  ev('start', 'biz.deck', '2026-12-14T10:00'), ev('stop', 'biz.deck', '2026-12-14T11:00'),
+], '2026-12-18T12:00');
+near(row(pOff, 'work').done, 8);
+
+// pause_cfg: custom targetCat, weekend days, allDay, custom startMin/endMin
+const pCustom = run([
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'biz', days: [5, 6], allDay: true, allHistory: true }),
+  ev('cat', 'rest', '2026-12-01T00:00', { pausesWork: true }),
+  ev('start', 'biz', '2026-12-19T19:00'), ev('stop', 'biz', '2026-12-19T22:00'), // Saturday
+  ev('start', 'rest', '2026-12-19T20:00'), ev('stop', 'rest', '2026-12-19T21:00'),
+], '2026-12-20T12:00');
+near(row(pCustom, 'biz').done, 2);
+
+const pWin = run([
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'work', days: [0], allDay: false, startMin: 1200, endMin: 1320, allHistory: true }),
+  ev('start', 'work', '2026-12-14T19:00'), ev('stop', 'work', '2026-12-14T22:00'),
+  ev('start', 'biz', '2026-12-14T20:30'), ev('stop', 'biz', '2026-12-14T21:00'), // 20:30 in 20:00-22:00
+  ev('start', 'biz', '2026-12-14T19:15'), ev('stop', 'biz', '2026-12-14T19:30'), // outside window
+], '2026-12-18T12:00');
+near(row(pWin, 'work').done, 2.5);
+
+// pause_cfg: defaultPauses applies when category omits pausesWork
+const pDef = run([
+  ev('cat', 'misc', '2026-12-01T00:00', {}),
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'work', days: [0], allDay: false, startMin: 540, endMin: 1080, defaultPauses: true, allHistory: true }),
+  ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
+  ev('start', 'misc', '2026-12-14T10:00'), ev('stop', 'misc', '2026-12-14T10:30'),
+], '2026-12-18T12:00');
+near(row(pDef, 'work').done, 7.5);
+
+// pause_cfg: week-scoped applies only from target week onward; allHistory overrides
+const pWkEvs = [
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: false, week: week + 7 }),
+  ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
+  ev('start', 'biz', '2026-12-14T10:00'), ev('stop', 'biz', '2026-12-14T11:00'),
+  ev('start', 'work', '2026-12-21T09:00'), ev('stop', 'work', '2026-12-21T17:00'),
+  ev('start', 'biz', '2026-12-21T10:00'), ev('stop', 'biz', '2026-12-21T11:00'),
+];
+near(row(run(pWkEvs, '2026-12-22T12:00', week), 'work').done, 7);
+near(row(run(pWkEvs, '2026-12-22T12:00', week + 7), 'work').done, 8);
+const pAllHist = pWkEvs.concat([ev('pause_cfg', '', '2026-12-22T09:00', { enabled: false, allHistory: true })]);
+near(row(run(pAllHist, '2026-12-22T12:00', week), 'work').done, 8);
+
+// move_cat remaps pauseCfg.targetCat and pauseByWeek
+const pMove = L.derive(setup.concat([
+  ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'biz', allHistory: true }),
+  ev('pause_cfg', '', '2026-12-14T09:00', { enabled: true, targetCat: 'biz.deck', week: week + 7 }),
+  ev('move_cat', '', '2026-12-15T12:00', { from: 'biz', to: 'side' }),
+]));
+assert.strictEqual(pMove.pauseCfg.targetCat, 'side');
+assert.strictEqual(pMove.pauseByWeek[week + 7].targetCat, 'side.deck');
+
 console.log('all logic tests passed');

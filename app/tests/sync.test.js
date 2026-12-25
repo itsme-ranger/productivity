@@ -39,16 +39,20 @@ const events = [
   { id: 'w', ts: t + 3616000, device: 'mac', action: 'weights', cat: '', data: { week: week, weights: [1, 1, 1, 1, 1, 1, 0.5] } },
   { id: 'r', ts: t + 3617000, device: 'mac', action: 'stop_rule', cat: '', data: { id: 'sr1', name: 'Rest', cat: 'work', stopCats: [], startCats: ['biz'], autoOnStop: true, showButton: true } },
   { id: 'tg', ts: t + 3618000, device: 'mac', action: 'target', cat: '', data: { key: 'biz', week: week, hours: 13 } },
+  { id: 'co', ts: t + 3619000, device: 'mac', action: 'cat_order', cat: '', data: { orders: { biz: 0, work: 10 } } },
+  { id: 'mv', ts: t + 3620000, device: 'mac', action: 'move_cat', cat: '', data: { from: 'old', to: 'newcat' } },
+  { id: 'al', ts: t + 3621000, device: 'mac', action: 'alarm', cat: '', data: { id: 'a1', name: 'Sprint', durationSec: 1500, snoozeSec: 300, triggerOn: 'manual', cat: '', sound: true, vibrate: true } },
+  { id: 'pc', ts: t + 3622000, device: 'mac', action: 'pause_cfg', cat: '', data: { enabled: true, targetCat: 'work', days: [0, 1, 2, 3, 4], allDay: false, startMin: 540, endMin: 1080, defaultPauses: false, week: week } },
 ];
 let out = post({ key: 'secret', since: 0, events });
 assert(out.ok, out.error);
-assert.strictEqual(out.cursor, 5);
+assert.strictEqual(out.cursor, 9);
 assert.strictEqual(out.events[0].device, 'HACK()');
 assert.strictEqual(sheets.app_summary.rows[0].length, 17);
-out = post({ key: 'secret', since: 5, events }); // retry must not duplicate
+out = post({ key: 'secret', since: 9, events }); // retry must not duplicate
 assert(out.ok, out.error);
 assert.strictEqual(out.events.length, 0);
-assert.strictEqual(sheets.app_events.rows.length, 6);
+assert.strictEqual(sheets.app_events.rows.length, 10);
 assert.strictEqual(sheets.app_sessions.rows.length, 2);
 
 // seconds preserved in app_sessions (3615s = 1h 0m 15s)
@@ -59,6 +63,6 @@ const d = h => vm.runInContext(`new Date(${t + h * 3600000})`, ctx);
 sheets['work-records'] = sheet([['start', 'end', 'type'], [d(-48), d(-40), 1], [d(-47), d(-46), -1], [d(-30), '', 1]]);
 ctx.importHistory();
 ctx.importHistory();
-assert.strictEqual(sheets.app_events.rows.length, 1 + 5 + 3);
+assert.strictEqual(sheets.app_events.rows.length, 1 + 9 + 3);
 assert.strictEqual(sheets.app_sessions.rows.length, 1 + 3);
 console.log('all sync tests passed');

@@ -413,6 +413,23 @@ const weightsSummary = w => {
   if (monSatSame) return `Mon–Sat ${fmtW(w[0])} · Sun ${fmtW(w[6])}`;
   return DAYS.map((d, i) => `${d} ${fmtW(w[i])}`).join(' · ');
 };
+const fmtMin = m => {
+  const c = Math.max(0, Math.min(1440, Math.round(m)));
+  return `${String(Math.floor(c / 60)).padStart(2, '0')}:${String(c % 60).padStart(2, '0')}`;
+};
+const parseTimeMin = str => {
+  const m = String(str || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hh = +m[1], mm = +m[2];
+  if (hh > 24 || mm > 59 || (hh === 24 && mm > 0)) return null;
+  return hh * 60 + mm;
+};
+const pauseWindowLabel = cfg => !cfg || !cfg.enabled
+  ? 'disabled'
+  : `${cfg.days.length === 7 ? 'every day' : (cfg.days.length ? cfg.days.map(i => DAYS[i]).join(', ') : 'no days')} ${cfg.allDay ? 'all day' : `${fmtMin(cfg.startMin)}–${fmtMin(cfg.endMin)}`}`;
+const eqDaysText = s => s.isThisWeek
+  ? (s.weightLeft > 0 ? `${s.daysLeft}d (${fmtW(s.weightLeft)} eq-days)` : '0 eq-days left')
+  : s.isFuture ? `${s.daysLeft}d (${fmtW(s.weightLeft)} eq-days)` : 'week ended';
 
 let toastTimer;
 function toast(text, label, act) {
@@ -616,15 +633,13 @@ const screens = {
     const alarmDefs = liveAlarms();
     const runningList = Object.values(state.running);
     const running = runningList.map(r => {
-      const auto = rulesForStop(r.cat);
-      const quickBtns = rules.filter(x => !x.autoOnStop && x.showButton && x.cat === r.cat);
-      const hint = auto.length ? `<div class="mute">On stop: ${esc(auto.map(ruleSummary).join(' · '))}</div>` : '';
-      const stopBtns = auto.length
-        ? `<button class="primary" data-do="stop" data-cat="${esc(r.cat)}">Stop &amp; trigger</button>
-           <button class="small" data-do="stopOnly" data-cat="${esc(r.cat)}">Stop only</button>`
-        : `<button class="primary" data-do="stop" data-cat="${esc(r.cat)}">Stop</button>`;
-      const extraBtns = quickBtns.map(q =>
-        `<button class="small" data-do="runRule" data-id="${esc(q.id)}">${esc(q.name || 'Stop → ' + ruleSummary(q))}</button>`
+      const presetBtns = rules.filter(x => x.cat === r.cat && (x.autoOnStop || x.showButton));
+      const hint = presetBtns.length
+        ? `<div class="mute">${presetBtns.map(q => esc(`${q.name || 'Preset'}: ${ruleSummary(q)}`)).join(' · ')}</div>`
+        : '';
+      const stopBtns = `<button class="primary" data-do="stopOnly" data-cat="${esc(r.cat)}">Stop</button>`;
+      const extraBtns = presetBtns.map(q =>
+        `<button class="small" data-do="runRule" data-id="${esc(q.id)}" title="${esc(ruleSummary(q))}">${esc(q.name || 'Stop → ' + ruleSummary(q))}</button>`
       ).join('');
       return `<div class="card">
         <div class="row">
@@ -634,8 +649,8 @@ const screens = {
         <div class="btn-row">${stopBtns}${extraBtns}</div>
       </div>`;
     }).join('');
-    const stopAllBtns = runningList.length ? rules.filter(x => x.cat === '*' && x.showButton).map(q =>
-      `<button class="small" data-do="runRule" data-id="${esc(q.id)}">${esc(q.name || 'Stop all · ' + ruleSummary(q))}</button>`
+    const stopAllBtns = runningList.length ? rules.filter(x => x.cat === '*' && (x.autoOnStop || x.showButton)).map(q =>
+      `<button class="small" data-do="runRule" data-id="${esc(q.id)}" title="${esc(ruleSummary(q))}">${esc(q.name || 'Stop all · ' + ruleSummary(q))}</button>`
     ).join('') : '';
 
     const activeAlarmsHtml = activeAlarms.map(a => {
@@ -710,53 +725,58 @@ const screens = {
   Summary() {
     const now = Date.now(), week = weekOf(now) + weekShift * 7;
     const s = buildSummaryCache(now, week), t = s.total;
-    const tMeta = renderSummaryMetrics(t, s);
-    const leftDaysLabel = s.isThisWeek ? ` · <b>${s.daysLeft} day${s.daysLeft === 1 ? '' : 's'}</b> (${fmtW(s.weightLeft)} eq) from today` : s.isFuture ? ` · ${s.daysLeft} days (${fmtW(s.weightLeft)} eq)` : '';
+    const eqDaysLabel = eqDaysText(s);
     const trend = items => {
       const v = Array.from({ length: 12 }, (_, i) => Math.max(0, hoursInWeek(s.intervals, items, week - (11 - i) * 7)));
       const max = Math.max(...v, 1);
       return `<div class="mute" style="margin-top:8px">12-week trend</div><div class="spark" title="12 weeks">${v.map(h => `<i style="height:${h / max * 100}%" title="${hours(h)}"></i>`).join('')}</div>`;
     };
-    const card = r => {
+    const renderCard = (r, isTotal) => {
+      const rawKey = isTotal ? '__total__' : r.key;
       const m = renderSummaryMetrics(r, s);
-      const pill = statusPill(r, s);
-      const k = esc(r.key);
-      const id = `sum:${r.key}`;
+      const pill = statusPill(Object.assign({ kind: 'total' }, r), s);
+      const k = esc(rawKey);
+      const id = `sum:${rawKey}`;
       const isOpen = openDetails.has(id) ? ' open' : '';
+      const pdText = r.perDay != null ? `${hours(r.perDay)}/eq` : '—';
+      const title = isTotal ? 'All categories' : esc(keyName(r.key));
+      const carryNote = r.carry ? ` <span class="mute">(${isTotal ? 'incl. ' : '+'}${hours(r.carry)} carried)</span>` : '';
       return `<details class="card sum-card" data-detail="${esc(id)}"${isOpen}>
         <summary>
           <div class="row">
-            <b class="chev">${esc(keyName(r.key))}</b>
+            <b class="chev">${title}</b>
             <span class="pill ${pill.cls}" data-live="${k}:pill">${esc(pill.text)}</span>
           </div>
           <div class="bar"><i data-live="${k}:bar" style="width:${m.pct}%"></i></div>
           <div class="num" style="font-size:14px">
-            <span data-live="${k}:done">${hours(r.done)}</span> / ${hours(m.totalGoal)}${r.carry ? ` <span class="mute">(+${hours(r.carry)} carried)</span>` : ''}
+            <span data-live="${k}:done">${hours(r.done)}</span> / ${hours(m.totalGoal)}${carryNote}
             · <b data-live="${k}:left">${hours(r.left)}</b> left
+          </div>
+          <div class="mute num" style="font-size:13px;margin-top:2px">
+            <b data-live="${k}:pd">${pdText}</b> · <span data-live="${k}:eqdays">${esc(eqDaysLabel)}</span>
           </div>
         </summary>
         <div class="sum-body">
           ${m.todayBlock}
-          ${dayTable(r, r.key)}
-          ${trend(r.items)}
+          ${dayTable(r, rawKey)}
+          ${isTotal ? '' : trend(r.items)}
         </div>
       </details>`;
     };
-    const anyCollapsed = s.rows.some(r => !openDetails.has(`sum:${r.key}`));
+    const anyCollapsed = !openDetails.has('sum:__total__') || s.rows.some(r => !openDetails.has(`sum:${r.key}`));
+    const targetedKeys = new Set(s.rows.map(r => r.key));
+    const untargetedTops = liveCats().filter(c => !c.includes('.') && !targetedKeys.has(c));
+    const untargetedNote = untargetedTops.length
+      ? `<p class="mute">Not counted in All categories (no weekly target): ${esc(untargetedTops.map(name).join(', '))}.</p>`
+      : '';
     const from = dayStart(dayIndex(now)), bars = s.intervals.filter(v => v.mult > 0 && v.end > from && v.start < from + DAY_MS)
       .map(v => `<i style="left:${Math.max(0, v.start - from) / DAY_MS * 100}%;width:${(Math.min(v.end, from + DAY_MS) - Math.max(v.start, from)) / DAY_MS * 100}%" title="${esc(name(v.cat))} (${clock(v.start)}–${clock(v.end)})"></i>`).join('');
     return `<div class="row" style="margin-top:14px"><button data-do="week" data-n="-1">◀</button><b>Week of ${weekLabel(week)}</b><button data-do="week" data-n="1">▶</button></div>
       <p class="mute num"><span data-live="__asof">As of ${clock(now)}</span> · Weights: ${esc(weightsSummary(s.weights))} (${fmtW(s.weekWeight)} eq)</p>
-      <div class="card">
-        <b>All categories</b>
-        <div class="bar"><i data-live="__total__:bar" style="width:${tMeta.pct}%"></i></div>
-        <div class="clock num"><span data-live="__total__:left">${hours(t.left)}</span> left</div>
-        <div class="num"><span data-live="__total__:done">${hours(t.done)}</span> of ${hours(tMeta.totalGoal)}${t.carry ? ` <span class="mute">(incl. ${hours(t.carry)} carried)</span>` : ''}${leftDaysLabel}</div>
-        ${tMeta.todayBlock}
-        ${dayTable(t, '__total__')}
-      </div>
+      ${renderCard(t, true)}
       ${s.rows.length ? `<div class="row" style="margin:14px 0 8px"><h2 style="margin:0">Categories</h2><button class="small" data-do="${anyCollapsed ? 'expandAllSum' : 'collapseAllSum'}">${anyCollapsed ? 'Expand all' : 'Collapse all'}</button></div>` : ''}
-      ${s.rows.map(card).join('') || '<p class="mute">No targets for this week. Add them under Plan.</p>'}
+      ${s.rows.map(r => renderCard(r, false)).join('') || '<p class="mute">No targets for this week. Add them under Plan.</p>'}
+      ${untargetedNote}
       <h2>Today, 00–24</h2><div class="timeline">${bars}</div>`;
   },
   Plan() {
@@ -768,6 +788,8 @@ const screens = {
     const keys = all.concat(combos.map(c => 'combo:' + c.id));
     const curW = weightsFor(state.weights, week);
     const wSum = curW.reduce((a, b) => a + b, 0);
+    const curPause = pauseCfgFor(state, week);
+    const pauseTargets = [...new Set(all.concat(curPause.targetCat ? [curPause.targetCat] : []))];
     const targets = keys.filter(k => targetFor(state.targets[k], week) != null)
       .map(k => `<div class="row"><span>${esc(keyName(k))}</span><span class="num">${targetFor(state.targets[k], week)}h (${hours(targetFor(state.targets[k], week))}) / week</span></div>`).join('');
     return `<h2>Groups and subgroups</h2>
@@ -777,7 +799,13 @@ const screens = {
         const depth = c.split('.').length - 1;
         return `<div class="card cat-row" style="margin-left:${depth * 18}px">
           <span class="cat-main"><b>${esc(name(c))}</b>
-          <div class="mute">${esc(c)}${state.cats[c].pausesWork ? ' · pauses work' : ''}${state.cats[c].carry ? ' · carries over' : ''}</div></span>
+          <div class="mute">${esc(c)}${(() => {
+            const pf = state.cats[c].pausesWork;
+            if (matches(c, curPause.targetCat)) return '';
+            if (pf === true) return ` · pauses ${esc(curPause.targetCat)}${curPause.enabled ? '' : ' (off)'}`;
+            if (pf == null && curPause.defaultPauses) return ` · pauses ${esc(curPause.targetCat)} (${curPause.enabled ? 'default' : 'off'})`;
+            return '';
+          })()}${state.cats[c].carry ? ' · carries over' : ''}</div></span>
           <span class="cat-actions">
             <button class="icon-btn" data-do="moveCatOrder" data-cat="${esc(c)}" data-dir="-1" title="Move up"${idx === 0 ? ' disabled' : ''}>↑</button>
             <button class="icon-btn" data-do="moveCatOrder" data-cat="${esc(c)}" data-dir="1" title="Move down"${idx === sibs.length - 1 ? ' disabled' : ''}>↓</button>
@@ -792,6 +820,27 @@ const screens = {
         <div class="day-grid">${DAYS.map((d, i) => `<label>${d}<input name="w${i}" type="number" step="0.05" min="0" max="10" value="${curW[i]}" required></label>`).join('')}</div>
         <div class="btn-row" style="width:100%"><button class="primary">Save weights</button><button type="button" data-do="resetWeights">Reset Mon–Sat 1, Sun 0.5</button></div>
         <span class="mute">Total: ${fmtW(wSum)} day-equivalents. Applies from week of ${weekLabel(week)} until changed. Set a day to 0 for a rest day.</span>
+      </form>
+      <h2>Auto-pause rule</h2>
+      <form data-form="pauseCfg" class="card">
+        <label class="chk" style="width:100%"><input type="checkbox" name="enabled"${curPause.enabled ? ' checked' : ''}> Enable auto-pause</label>
+        <label class="field">Paused category<select name="targetCat">${pauseTargets.map(c => `<option value="${esc(c)}"${c === curPause.targetCat ? ' selected' : ''}>${esc(name(c))} (${esc(c)})</option>`).join('')}</select></label>
+        <div style="width:100%"><div class="mute" style="margin-bottom:4px">Days active:</div>${DAYS.map((d, i) => `<label class="chk"><input type="checkbox" name="days" value="${i}"${curPause.days.includes(i) ? ' checked' : ''}> ${d}</label>`).join('')}</div>
+        <label class="chk" style="width:100%"><input type="checkbox" name="allDay"${curPause.allDay ? ' checked' : ''}> All day (00:00–24:00)</label>
+        <div class="split-dt">
+          <label class="field">Start<input name="startTime" type="time" value="${fmtMin(curPause.startMin)}"${curPause.allDay ? ' disabled' : ''}></label>
+          <label class="field">End<input name="endTime" type="time" value="${fmtMin(Math.min(1440, curPause.endMin)) === '24:00' ? '23:59' : fmtMin(curPause.endMin)}"${curPause.allDay ? ' disabled' : ''}></label>
+        </div>
+        <label class="chk" style="width:100%"><input type="checkbox" name="defaultPauses"${curPause.defaultPauses ? ' checked' : ''}> Pause target by default for categories without an explicit setting</label>
+        <label class="field">Apply scope<select name="scope">
+          <option value="week">From week of ${weekLabel(week)} onward</option>
+          <option value="all">Apply to all history</option>
+        </select></label>
+        <div class="btn-row" style="width:100%">
+          <button class="primary">Save rule</button>
+          <button type="button" data-do="resetPauseCfg">Reset Mon–Fri 09–18</button>
+        </div>
+        <span class="mute">Active rule: ${esc(curPause.enabled ? `subtracts from ${name(curPause.targetCat)} · ${pauseWindowLabel(curPause)}` : 'disabled')}.</span>
       </form>
       <h2>Weekly targets</h2><div class="card">${targets || '<span class="mute">None yet.</span>'}</div>
       <form data-form="target" class="card"><select name="key">${options(keys, keyName)}</select>
@@ -838,10 +887,10 @@ const screens = {
         <div style="width:100%"><div class="mute">Also stop:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="stopCats" value="${esc(c)}"> ${esc(name(c))}</label>`).join('')}</div>
         <div style="width:100%"><div class="mute">Auto-start:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="startCats" value="${esc(c)}"> ${esc(name(c))}</label>`).join('')}</div>
         <label class="field">Start alarm<select name="alarmId"><option value="">None</option>${alarmDefs.map(a => `<option value="${esc(a.id)}">${esc(a.name || fmtDurShort(a.durationSec))} (${fmtDurShort(a.durationSec)})</option>`).join('')}</select></label>
-        <label class="chk"><input type="checkbox" name="autoOnStop" checked> Auto-run on regular Stop button</label>
+        <label class="chk"><input type="checkbox" name="autoOnStop" checked> Show as named stop button on Home (Stop stays stop-only)</label>
         <label class="chk"><input type="checkbox" name="showButton" checked> Show quick button on Home</label>
         <button class="primary">Add trigger</button>
-        <span class="mute">Auto-triggered actions do not chain into other stop triggers (prevents loops). Starting a "pauses work" timer on weekdays 09–18 still subtracts from work.</span>
+        <span class="mute">Auto-triggered actions do not chain into other stop triggers (prevents loops). Starting a pausing timer during ${esc(pauseWindowLabel(curPause))} still subtracts from ${esc(name(curPause.targetCat))}.</span>
       </form>
       <h2>Combinations</h2>
       ${combos.map(c => `<div class="card row"><span><b>${esc(c.name)}</b> <span class="mute">${esc(c.items.map(name).join(' + '))}</span></span>
@@ -886,7 +935,7 @@ const screens = {
             <option value="replace">Replace all local events</option>
           </select></label>
           <button class="small">Restore backup</button>
-          <span class="mute">Accepts v3 backup JSON and legacy event-array exports. Secret sync key is never included in backups.</span>
+          <span class="mute">Accepts v3/v4 backup JSON and legacy event-array exports. Secret sync key is never included in backups.</span>
         </form>
       </div>`;
   },
@@ -919,15 +968,15 @@ function updateSummaryLive() {
     set(key, 'tdone', hours(r.doneToday));
     set(key, 'ttgt', hours(r.todayTarget));
     setHtml(key, 'tleft', s.todayWeight === 0 ? ' (rest day)' : r.todayLeft > SEC_EPS ? ` · <b>${hours(r.todayLeft)}</b> left today` : ' · <b class="okText">done today</b>');
+    set(key, 'pd', r.perDay != null ? `${hours(r.perDay)}/eq` : '—');
+    set(key, 'eqdays', eqDaysText(s));
     set(key, 'sp', `${hours(r.startPacePerUnit)}/eq`);
     const p = paceDeltaText(r.startPacePerUnit, r.basePerUnit);
     const spd = document.querySelector(`[data-live="${key}:spd"]`);
     if (spd) { spd.textContent = ` · ${p.text}`; spd.className = p.cls; }
-    if (key !== '__total__') {
-      const pill = statusPill(r, s);
-      const pel = document.querySelector(`[data-live="${key}:pill"]`);
-      if (pel) { pel.textContent = pill.text; pel.className = `pill ${pill.cls}`; }
-    }
+    const pill = statusPill(Object.assign({ kind: 'total' }, r), s);
+    const pel = document.querySelector(`[data-live="${key}:pill"]`);
+    if (pel) { pel.textContent = pill.text; pel.className = `pill ${pill.cls}`; }
     if (s.weightAfterToday > 0) set(key, 'next', `${hours(r.nextPacePerUnit)}/eq`);
     r.byDay.forEach(d => {
       set(key, `d${d.wd}a`, hours(d.actual));
@@ -1009,10 +1058,12 @@ const actions = {
   close: () => { pendingRestore = null; },
   week: b => { weekShift += +b.dataset.n; render(); },
   expandAllSum: () => {
+    openDetails.add('sum:__total__');
     if (summaryCache) summaryCache.full.rows.forEach(r => openDetails.add(`sum:${r.key}`));
     render();
   },
   collapseAllSum: () => {
+    openDetails.delete('sum:__total__');
     if (summaryCache) summaryCache.full.rows.forEach(r => openDetails.delete(`sum:${r.key}`));
     render();
   },
@@ -1024,6 +1075,10 @@ const actions = {
   resetWeights: () => {
     if (document.activeElement) document.activeElement.blur();
     return record('weights', '', { week: weekOf(Date.now()), weights: DEFAULT_WEIGHTS.slice() });
+  },
+  resetPauseCfg: () => {
+    if (document.activeElement) document.activeElement.blur();
+    return record('pause_cfg', '', Object.assign({}, DEFAULT_PAUSE_CFG, { week: weekOf(Date.now()) }));
   },
   moveCatOrder: b => {
     const target = b.dataset.cat, dir = +b.dataset.dir;
@@ -1044,6 +1099,8 @@ const actions = {
     const curParent = dot < 0 ? '' : c.path.slice(0, dot);
     const curSlug = dot < 0 ? c.path : c.path.slice(dot + 1);
     const validParents = liveCats().filter(p => !matches(p, c.path));
+    const curPause = pauseCfgFor(state, weekOf(Date.now()));
+    const pauseChk = c.pausesWork === true || (c.pausesWork == null && curPause.defaultPauses);
     dialog(`<b>Edit / Move category</b>
       <form data-form="editCat" data-cat="${esc(c.path)}" style="margin-top:8px">
         <label class="field">Label<input name="label" value="${esc(c.label || curSlug)}" maxlength="40" required></label>
@@ -1052,7 +1109,7 @@ const actions = {
           ${validParents.map(p => `<option value="${esc(p)}"${p === curParent ? ' selected' : ''}>under ${esc(name(p))}</option>`).join('')}
         </select></label>
         <label class="field">Slug / ID path segment<input name="slug" value="${esc(curSlug)}" maxlength="40" pattern="[a-z0-9-]+" required></label>
-        <label class="chk"><input type="checkbox" name="pausesWork"${c.pausesWork ? ' checked' : ''}> Pauses work (weekdays 09–18)</label>
+        <label class="chk"><input type="checkbox" name="pausesWork"${pauseChk ? ' checked' : ''}> Pauses ${esc(name(curPause.targetCat))} (${esc(pauseWindowLabel(curPause))})</label>
         <label class="chk" id="cat-carry-wrap"${curParent ? ' style="display:none"' : ''}><input type="checkbox" name="carry"${c.carry ? ' checked' : ''}> Carry unfinished hours over</label>
         <label class="chk"><input type="checkbox" name="archived"> Archive (history is kept)</label>
         <button class="primary">Save</button>
@@ -1096,7 +1153,7 @@ const actions = {
       <div style="width:100%"><div class="mute">Also stop:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="stopCats" value="${esc(c)}"${r.stopCats.includes(c) ? ' checked' : ''}> ${esc(name(c))}</label>`).join('')}</div>
       <div style="width:100%"><div class="mute">Auto-start:</div>${all.map(c => `<label class="chk"><input type="checkbox" name="startCats" value="${esc(c)}"${r.startCats.includes(c) ? ' checked' : ''}> ${esc(name(c))}</label>`).join('')}</div>
       <label class="field">Start alarm<select name="alarmId"><option value="">None</option>${alarmDefs.map(a => `<option value="${esc(a.id)}"${r.alarmId === a.id ? ' selected' : ''}>${esc(a.name || fmtDurShort(a.durationSec))} (${fmtDurShort(a.durationSec)})</option>`).join('')}</select></label>
-      <label class="chk"><input type="checkbox" name="autoOnStop"${r.autoOnStop ? ' checked' : ''}> Auto-run on regular Stop button</label>
+      <label class="chk"><input type="checkbox" name="autoOnStop"${r.autoOnStop ? ' checked' : ''}> Show as named stop button on Home (Stop stays stop-only)</label>
       <label class="chk"><input type="checkbox" name="showButton"${r.showButton ? ' checked' : ''}> Show quick button on Home</label>
       <button class="primary">Save</button></form>`);
   },
@@ -1149,7 +1206,7 @@ const actions = {
   export: () => {
     const payload = {
       format: 'time-tracker-backup',
-      version: 3,
+      version: 4,
       exportedAt: Date.now(),
       events: events.map(({ pending, ...e }) => e),
       activeAlarms,
@@ -1208,7 +1265,7 @@ const forms = {
     const parent = d.get('parent'), path = parent ? parent + '.' + slug : slug;
     if (!slug) return toast('Use letters or numbers in the name.');
     if (state.cats[path] && !state.cats[path].archived) return toast('That name already exists.');
-    return record('cat', path, { label: d.get('label').trim(), pausesWork: path.split('.')[0] !== 'work' });
+    return record('cat', path, { label: d.get('label').trim(), pausesWork: !matches(path, pauseCfgFor(state, weekOf(Date.now())).targetCat) });
   },
   editCat: async (f, d) => {
     const from = f.dataset.cat;
@@ -1241,6 +1298,23 @@ const forms = {
     if (w.some(x => !isFinite(x) || x < 0)) return toast('Weights must be 0 or greater.');
     if (w.reduce((a, b) => a + b, 0) <= 0) return toast('At least one day weight must be > 0.');
     return record('weights', '', { week: weekOf(Date.now()), weights: w });
+  },
+  pauseCfg: (f, d) => {
+    const enabled = d.has('enabled');
+    const targetCat = String(d.get('targetCat') || '').trim() || 'work';
+    const days = d.getAll('days').map(Number).filter(x => isFinite(x) && x >= 0 && x <= 6).sort((a, b) => a - b);
+    const allDay = d.has('allDay');
+    const curPause = pauseCfgFor(state, weekOf(Date.now()));
+    const sMin = allDay ? 0 : (parseTimeMin(d.get('startTime')) ?? curPause.startMin);
+    const eMin = allDay ? 1440 : (parseTimeMin(d.get('endTime')) ?? curPause.endMin);
+    if (!allDay && eMin <= sMin) return toast('End time must be after start time.');
+    const payload = {
+      enabled, targetCat, days, allDay, startMin: sMin, endMin: eMin,
+      defaultPauses: d.has('defaultPauses')
+    };
+    if (d.get('scope') === 'all') payload.allHistory = true;
+    else payload.week = weekOf(Date.now());
+    return record('pause_cfg', '', payload);
   },
   target: (f, d) => d.get('key') && record('target', '', { key: d.get('key'), week: weekOf(Date.now()), hours: +d.get('hours') }),
   carry: (f, d) => d.get('key') && record('carry', '', { key: d.get('key'), week: weekOf(Date.now()), hours: +d.get('hours') }),
@@ -1391,6 +1465,11 @@ document.addEventListener('change', e => {
   if (e.target.closest('form[data-form="editCat"]') && e.target.name === 'parent') {
     const wrap = $('#cat-carry-wrap');
     if (wrap) wrap.style.display = e.target.value ? 'none' : '';
+  }
+  if (e.target.closest('form[data-form="pauseCfg"]') && e.target.name === 'allDay') {
+    const f = e.target.closest('form');
+    if (f.startTime) f.startTime.disabled = e.target.checked;
+    if (f.endTime) f.endTime.disabled = e.target.checked;
   }
   if (e.target.closest('form[data-form="editSession"]')) updateEditSessionPreview();
 });

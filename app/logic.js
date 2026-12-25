@@ -4,6 +4,15 @@ var TZ_MS = 7 * 3600000; // Asia/Jakarta, no daylight saving
 var DAY_MS = 86400000;
 var HOUR_MS = 3600000;
 var DEFAULT_WEIGHTS = [1, 1, 1, 1, 1, 1, 0.5]; // Mon..Sun
+var DEFAULT_PAUSE_CFG = {
+  enabled: true,
+  targetCat: 'work',
+  days: [0, 1, 2, 3, 4], // 0 = Mon .. 6 = Sun
+  allDay: false,
+  startMin: 540,         // 09:00
+  endMin: 1080,          // 18:00
+  defaultPauses: false
+};
 
 function dayIndex(ts) { return Math.floor((ts + TZ_MS) / DAY_MS); }
 function dayStart(day) { return day * DAY_MS - TZ_MS; }
@@ -59,6 +68,39 @@ function sumWeights(weights, fromIdx, toIdx) {
   return s;
 }
 
+function normalizePauseCfg(d) {
+  d = d || {};
+  var days = Array.isArray(d.days)
+    ? dedupe(d.days.map(function (x) { return Math.floor(Number(x)); })
+        .filter(function (x) { return isFinite(x) && x >= 0 && x <= 6; }))
+        .sort(function (a, b) { return a - b; })
+    : DEFAULT_PAUSE_CFG.days.slice();
+  var allDay = !!d.allDay;
+  var sMin = d.startMin != null && isFinite(Number(d.startMin))
+    ? Math.max(0, Math.min(1439, Math.round(Number(d.startMin)))) : DEFAULT_PAUSE_CFG.startMin;
+  var eMin = d.endMin != null && isFinite(Number(d.endMin))
+    ? Math.max(1, Math.min(1440, Math.round(Number(d.endMin)))) : DEFAULT_PAUSE_CFG.endMin;
+  if (!allDay && eMin <= sMin) { sMin = DEFAULT_PAUSE_CFG.startMin; eMin = DEFAULT_PAUSE_CFG.endMin; }
+  return {
+    enabled: d.enabled !== undefined ? !!d.enabled : true,
+    targetCat: typeof d.targetCat === 'string' && d.targetCat.trim() ? d.targetCat.trim() : 'work',
+    days: days,
+    allDay: allDay,
+    startMin: allDay ? 0 : sMin,
+    endMin: allDay ? 1440 : eMin,
+    defaultPauses: !!d.defaultPauses
+  };
+}
+
+function pauseCfgFor(state, week) {
+  var byWeek = (state && state.pauseByWeek) || {};
+  var best = null;
+  Object.keys(byWeek).forEach(function (w) {
+    if (+w <= week && (best === null || +w > best)) best = +w;
+  });
+  return best !== null ? byWeek[best] : ((state && state.pauseCfg) || DEFAULT_PAUSE_CFG);
+}
+
 function orderedPaths(paths, catOrders) {
   var orders = catOrders || {};
   var set = {};
@@ -108,6 +150,7 @@ function derive(events) {
   });
 
   var cats = {}, catOrders = {}, combos = {}, targets = {}, carries = {}, weights = {}, stopRules = {}, alarms = {};
+  var pauseCfg = normalizePauseCfg(DEFAULT_PAUSE_CFG), pauseByWeek = {};
   var running = {}, sessions = [], status = {};
 
   sorted.forEach(function (e) {
@@ -130,7 +173,7 @@ function derive(events) {
         path: e.cat,
         label: d.label != null ? String(d.label) : (prev ? prev.label : ''),
         archived: d.archived !== undefined ? !!d.archived : false,
-        pausesWork: d.pausesWork !== undefined ? !!d.pausesWork : (prev ? prev.pausesWork : false),
+        pausesWork: d.pausesWork !== undefined ? !!d.pausesWork : (prev ? prev.pausesWork : null),
         carry: e.cat.indexOf('.') >= 0 ? false : (d.carry !== undefined ? !!d.carry : false)
       };
     } else if (e.action === 'cat_order') {
@@ -210,6 +253,12 @@ function derive(events) {
         var al = alarms[aid];
         if (al.cat && al.cat !== '*') al.cat = replacePrefix(al.cat, from, to);
       });
+      pauseCfg = Object.assign({}, pauseCfg, { targetCat: replacePrefix(pauseCfg.targetCat, from, to) });
+      Object.keys(pauseByWeek).forEach(function (wk) {
+        pauseByWeek[wk] = Object.assign({}, pauseByWeek[wk], {
+          targetCat: replacePrefix(pauseByWeek[wk].targetCat, from, to)
+        });
+      });
     } else if (e.action === 'combo') {
       combos[d.id] = { id: d.id, name: d.name, items: d.items, archived: !!d.archived };
     } else if (e.action === 'target') {
@@ -218,6 +267,16 @@ function derive(events) {
       (carries[d.key] = carries[d.key] || {})[d.week] = d.hours;
     } else if (e.action === 'weights') {
       weights[d.week] = normalizeWeights(d.weights);
+    } else if (e.action === 'pause_cfg') {
+      var cfg = normalizePauseCfg(d);
+      if (d.allHistory) {
+        pauseCfg = cfg;
+        pauseByWeek = {};
+      } else if (d.week != null && isFinite(Number(d.week))) {
+        pauseByWeek[Number(d.week)] = cfg;
+      } else {
+        pauseCfg = cfg;
+      }
     } else if (e.action === 'stop_rule') {
       if (!d.id) return;
       stopRules[d.id] = {
@@ -252,44 +311,64 @@ function derive(events) {
     if (!x) return true;
     if (x.deleted) return false;
     if (x.start != null) s.start = x.start;
-    if (x.end != null) s.end = x.end;
+    if (x.end !== undefined) s.end = x.end; // null clears end and reopens the session
     return true;
   });
-  // an edit that gave a running timer an end time also stops it
+  // prune ended/deleted sessions and restore any session reopened with end: null
   Object.keys(running).forEach(function (c) {
     if (running[c].end != null || sessions.indexOf(running[c]) < 0) delete running[c];
+  });
+  sessions.forEach(function (s) {
+    if (!s.imported && s.end == null) {
+      if (!running[s.cat] || s.start >= running[s.cat].start) running[s.cat] = s;
+    }
   });
 
   return {
     sessions: sessions, running: running, status: status,
     cats: cats, catOrders: catOrders, combos: combos, targets: targets, carries: carries,
-    weights: weights, stopRules: stopRules, alarms: alarms
+    weights: weights, stopRules: stopRules, alarms: alarms,
+    pauseCfg: pauseCfg, pauseByWeek: pauseByWeek
   };
 }
 
-// Signed intervals: real sessions plus the automatic work break.
-// A side timer started on a weekday between 09:00 and 18:00 is subtracted from work.
+// Signed intervals: real sessions plus configurable automatic pause breaks.
+// By default, a pausing side timer started Mon–Fri between 09:00 and 18:00 is subtracted from work.
 function intervals(state, now) {
-  var out = [], breaks = [];
+  var out = [], breaksByTarget = {};
   state.sessions.forEach(function (s) {
     var end = s.end == null ? Math.max(now, s.start) : s.end;
     out.push({ cat: s.cat, start: s.start, end: end, mult: s.mult });
     if (s.imported) return; // old history already contains its break rows
+    var cfg = pauseCfgFor(state, weekOf(s.start));
+    if (!cfg || !cfg.enabled || !cfg.targetCat || !cfg.days.length) return;
+    if (matches(s.cat, cfg.targetCat)) return;
     var top = s.cat.split('.')[0];
-    var cat = state.cats[s.cat] || state.cats[top];
-    if (top === 'work' || !cat || !cat.pausesWork) return;
+    var ownCat = state.cats[s.cat];
+    var topCat = state.cats[top];
+    var shouldPause = ownCat && ownCat.pausesWork != null
+      ? !!ownCat.pausesWork
+      : (topCat && topCat.pausesWork != null ? !!topCat.pausesWork : !!cfg.defaultPauses);
+    if (!shouldPause) return;
     var day = dayIndex(s.start);
-    var hour = Math.floor((s.start - dayStart(day)) / HOUR_MS);
-    if (weekday(day) < 5 && hour >= 9 && hour < 18) breaks.push([s.start, end]);
+    var wd = weekday(day);
+    var minOfDay = (s.start - dayStart(day)) / 60000;
+    if (cfg.days.indexOf(wd) >= 0 && (cfg.allDay || (minOfDay >= cfg.startMin && minOfDay < cfg.endMin))) {
+      (breaksByTarget[cfg.targetCat] = breaksByTarget[cfg.targetCat] || []).push([s.start, end]);
+    }
   });
-  breaks.sort(function (a, b) { return a[0] - b[0]; });
-  var merged = [];
-  breaks.forEach(function (b) {
-    var last = merged[merged.length - 1];
-    if (last && b[0] <= last[1]) last[1] = Math.max(last[1], b[1]);
-    else merged.push([b[0], b[1]]);
+  Object.keys(breaksByTarget).forEach(function (targetCat) {
+    var breaks = breaksByTarget[targetCat].sort(function (a, b) { return a[0] - b[0]; });
+    var merged = [];
+    breaks.forEach(function (b) {
+      var last = merged[merged.length - 1];
+      if (last && b[0] <= last[1]) last[1] = Math.max(last[1], b[1]);
+      else merged.push([b[0], b[1]]);
+    });
+    merged.forEach(function (b) {
+      out.push({ cat: targetCat, start: b[0], end: b[1], mult: -1, auto: true });
+    });
   });
-  merged.forEach(function (b) { out.push({ cat: 'work', start: b[0], end: b[1], mult: -1, auto: true }); });
   return out;
 }
 
@@ -489,6 +568,7 @@ function summarize(state, now, week, precomputedIvs, carryCache) {
 if (typeof module !== 'undefined') {
   module.exports = {
     DEFAULT_WEIGHTS: DEFAULT_WEIGHTS,
+    DEFAULT_PAUSE_CFG: DEFAULT_PAUSE_CFG, normalizePauseCfg: normalizePauseCfg, pauseCfgFor: pauseCfgFor,
     matches: matches, replacePrefix: replacePrefix, orderedPaths: orderedPaths,
     derive: derive, summarize: summarize, intervals: intervals,
     hoursIn: hoursIn, hoursInWeek: hoursInWeek,
