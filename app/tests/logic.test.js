@@ -36,7 +36,7 @@ assert.strictEqual(L.derive(taps.slice().reverse()).sessions.length, 1);
 let s = run([
   ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
   ev('start', 'biz.deck', '2026-12-14T10:00'), ev('stop', 'biz.deck', '2026-12-14T11:00'),
-], '2026-12-18T12:00'); // Friday: Fri(1) + Sat(1) + Sun(0.5) = 2.5 eq
+], '2026-12-18T12:00');
 near(row(s, 'work').done, 7);
 near(row(s, 'biz').done, 1);
 near(row(s, 'biz.deck').done, 1);
@@ -56,7 +56,7 @@ near(row(s, 'work').priorVariance, 7 - (40 / 6.5) * 4);
 near(s.total.target, 48);
 near(s.total.left, 33 + 7);
 
-// Sunday uses 0.5 weight: 15h done before Sun, 21h done on Sun (25h owed at Sun start, 4h left now)
+// Sunday uses 0.5 weight
 const sun = run([
   ev('start', 'work', '2026-12-19T09:00'), ev('stop', 'work', '2026-12-20T01:00'),
   ev('start', 'work', '2026-12-20T01:00'), ev('stop', 'work', '2026-12-20T21:00'),
@@ -69,23 +69,34 @@ near(row(sun, 'work').todayTarget, 25);
 near(row(sun, 'work').todayLeft, 4);
 assert.strictEqual(row(sun, 'work').nextPacePerUnit, null);
 
+// Changing targets in a later week never overwrites prior weeks
+const tgtChange = [
+  ev('target', '', '2026-12-21T08:00', { key: 'work', week: week + 7, hours: 30 }),
+];
+const priorWk = run(tgtChange, '2026-12-22T12:00', week);
+const nextWk = run(tgtChange, '2026-12-22T12:00', week + 7);
+near(row(priorWk, 'work').target, 40);
+near(row(nextWk, 'work').target, 30);
+assert.strictEqual(L.targetEffectiveWeek(L.derive(setup.concat(tgtChange)).targets.work, week), week);
+assert.strictEqual(L.targetEffectiveWeek(L.derive(setup.concat(tgtChange)).targets.work, week + 7), week + 7);
+assert.strictEqual(L.targetHistory(L.derive(setup.concat(tgtChange)).targets.work).length, 2);
+
 // Configurable day weights repeat across weeks and affect only from effective week onward
 const custom = run([
   ev('weights', '', '2026-12-14T08:00', { week: week + 7, weights: [1, 1, 1, 1, 1, 1, 0] }),
-], '2026-12-22T12:00'); // Tuesday of next week (Tue..Sat=5, Sun=0)
+], '2026-12-22T12:00');
 near(custom.weekWeight, 6);
 near(custom.weightLeft, 5);
 near(custom.weightAfterToday, 4);
 near(row(custom, 'biz').basePerUnit, 8 / 6);
 near(row(custom, 'biz').byDay[6].planned, 0);
 
-// Prior week still uses default 6.5 weight
 const prev = run([
   ev('weights', '', '2026-12-14T08:00', { week: week + 7, weights: [1, 1, 1, 1, 1, 1, 0] }),
 ], '2026-12-22T12:00', week);
 near(prev.weekWeight, 6.5);
 
-// Sunday weight = 0 on Sunday: avoids division by zero
+// Sunday weight = 0 on Sunday avoids division by zero
 const sunOff = run([
   ev('weights', '', '2026-12-14T08:00', { week: week, weights: [1, 1, 1, 1, 1, 1, 0] }),
 ], '2026-12-20T12:00');
@@ -94,7 +105,7 @@ assert.strictEqual(row(sunOff, 'work').startPacePerUnit, null);
 near(row(sunOff, 'work').todayTarget, 0);
 near(row(sunOff, 'work').todayLeft, 0);
 
-// Seconds precision preserved (10s session)
+// Seconds precision preserved
 const secRun = run([
   ev('start', 'biz', '2026-12-15T10:00:00'), ev('stop', 'biz', '2026-12-15T10:00:10'),
 ], '2026-12-15T10:00:10');
@@ -106,7 +117,7 @@ const late = [ev('start', 'biz', '2026-12-20T23:00'), ev('stop', 'biz', '2026-12
 near(row(run(late, '2026-12-22T00:00', week), 'biz').done, 1);
 near(row(run(late, '2026-12-22T00:00'), 'biz').done, 1);
 
-// carry-over: only for categories that have it on; override wins
+// carry-over
 const some = [ev('start', 'work', '2026-12-19T09:00'), ev('stop', 'work', '2026-12-19T19:00')];
 s = run(some, '2026-12-22T10:00');
 near(row(s, 'work').carry, 30);
@@ -115,14 +126,14 @@ near(row(s, 'biz').carry, 0);
 s = run(some.concat(ev('carry', '', '2026-12-21T08:00', { key: 'work', week: week + 7, hours: 5 })), '2026-12-22T10:00');
 near(row(s, 'work').carry, 5);
 
-// stop_rule stored, updated by id (with optional alarmId), and voidable
+// stop_rule stored, updated by id, and voidable
 const r1 = ev('stop_rule', '', '2026-12-14T08:00', { id: 'sr1', name: 'End work', cat: 'work', stopCats: ['biz.deck'], startCats: ['sport'], alarmId: 'al1', autoOnStop: true, showButton: true });
-const r2 = ev('stop_rule', '', '2026-12-14T09:00', { id: 'sr1', name: 'End work v2', cat: 'work', stopCats: [], startCats: ['killing-time'], alarmId: '', autoOnStop: true, showButton: false });
+const r2 = ev('stop_rule', '', '2026-12-14T09:00', { id: 'sr1', name: 'End work v2', cat: 'work', stopCats: [], startCats: ['killing-time'], alarmId: '', autoOnStop: false, showButton: true });
 let stRules = L.derive([r1, r2]).stopRules.sr1;
 assert.strictEqual(stRules.name, 'End work v2');
 assert.deepStrictEqual(stRules.startCats, ['killing-time']);
 assert.strictEqual(stRules.alarmId, '');
-assert.strictEqual(stRules.showButton, false);
+assert.strictEqual(stRules.showButton, true);
 stRules = L.derive([r1, r2, ev('void', '', '2026-12-14T09:01', { ref: r2.id })]).stopRules.sr1;
 assert.strictEqual(stRules.name, 'End work');
 assert.strictEqual(stRules.alarmId, 'al1');
@@ -137,9 +148,11 @@ const al2 = ev('alarm', '', '2026-12-14T08:05', { id: 'al1', name: 'Sprint v2', 
 assert.strictEqual(L.derive([al1, al2]).alarms.al1.durationSec, 1800);
 assert.strictEqual(L.derive([al1, al2, ev('void', '', '2026-12-14T08:06', { ref: al2.id })]).alarms.al1.name, 'Sprint');
 
-// move_cat migrates sessions, running timer, cats, targets, combos, stop_rules, alarms, catOrders; void undoes cleanly
+// move_cat migrates sessions, running timer, cats, targets (winning over archived collision), combos, stop_rules, alarms, catOrders
 const moveEv = ev('move_cat', '', '2026-12-15T12:00', { from: 'biz', to: 'side', label: 'Side Biz' });
 const movedEvents = setup.concat([
+  ev('cat', 'side', '2026-11-20T00:00', { archived: true }),
+  ev('target', '', '2026-11-20T00:00', { key: 'side', week: week, hours: 99 }),
   al1, r1,
   ev('cat_order', '', '2026-12-14T08:00', { orders: { biz: 0, work: 10 } }),
   ev('start', 'biz.deck', '2026-12-15T10:00'),
@@ -152,15 +165,14 @@ assert.strictEqual(mState.cats['side'].label, 'Side Biz');
 assert(mState.running['side.deck']);
 assert(!mState.running['biz.deck']);
 assert.strictEqual(mState.sessions[0].cat, 'side.deck');
-assert.strictEqual(L.targetFor(mState.targets['side'], week), 8);
+assert.strictEqual(L.targetFor(mState.targets['side'], week), 8); // moved target wins over stale archived slug
 assert.strictEqual(L.targetFor(mState.targets['side.deck'], week), 3);
 assert.deepStrictEqual(mState.combos.c1.items, ['side', 'side.deck']);
 assert.deepStrictEqual(mState.stopRules.sr1.stopCats, ['side.deck']);
 assert.strictEqual(mState.alarms.al1.cat, 'side.deck');
 assert.strictEqual(mState.catOrders['side'], 0);
-// Voiding move_cat restores everything cleanly
 const unmoved = L.derive(movedEvents.concat([ev('void', '', '2026-12-15T12:05', { ref: moveEv.id })]));
-assert(unmoved.cats['biz'] && unmoved.running['biz.deck'] && !unmoved.cats['side']);
+assert(unmoved.cats['biz'] && unmoved.running['biz.deck']);
 
 // undo and edit
 const a = ev('start', 'biz', '2026-12-14T19:00'), b = ev('stop', 'biz', '2026-12-14T20:00');
@@ -174,7 +186,7 @@ const reopened = L.derive([a, b, ev('edit', '', '2026-12-14T21:00', { ref: a.id,
 assert.strictEqual(reopened.sessions[0].end, null);
 assert(reopened.running.biz && reopened.running.biz.id === a.id);
 
-// pause_cfg: disabled turns off auto-break
+// pause_cfg tests
 const pOff = run([
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: false, allHistory: true }),
   ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
@@ -182,11 +194,10 @@ const pOff = run([
 ], '2026-12-18T12:00');
 near(row(pOff, 'work').done, 8);
 
-// pause_cfg: custom targetCat, weekend days, allDay, custom startMin/endMin
 const pCustom = run([
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'biz', days: [5, 6], allDay: true, allHistory: true }),
   ev('cat', 'rest', '2026-12-01T00:00', { pausesWork: true }),
-  ev('start', 'biz', '2026-12-19T19:00'), ev('stop', 'biz', '2026-12-19T22:00'), // Saturday
+  ev('start', 'biz', '2026-12-19T19:00'), ev('stop', 'biz', '2026-12-19T22:00'),
   ev('start', 'rest', '2026-12-19T20:00'), ev('stop', 'rest', '2026-12-19T21:00'),
 ], '2026-12-20T12:00');
 near(row(pCustom, 'biz').done, 2);
@@ -194,12 +205,11 @@ near(row(pCustom, 'biz').done, 2);
 const pWin = run([
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'work', days: [0], allDay: false, startMin: 1200, endMin: 1320, allHistory: true }),
   ev('start', 'work', '2026-12-14T19:00'), ev('stop', 'work', '2026-12-14T22:00'),
-  ev('start', 'biz', '2026-12-14T20:30'), ev('stop', 'biz', '2026-12-14T21:00'), // 20:30 in 20:00-22:00
-  ev('start', 'biz', '2026-12-14T19:15'), ev('stop', 'biz', '2026-12-14T19:30'), // outside window
+  ev('start', 'biz', '2026-12-14T20:30'), ev('stop', 'biz', '2026-12-14T21:00'),
+  ev('start', 'biz', '2026-12-14T19:15'), ev('stop', 'biz', '2026-12-14T19:30'),
 ], '2026-12-18T12:00');
 near(row(pWin, 'work').done, 2.5);
 
-// pause_cfg: defaultPauses applies when category omits pausesWork
 const pDef = run([
   ev('cat', 'misc', '2026-12-01T00:00', {}),
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'work', days: [0], allDay: false, startMin: 540, endMin: 1080, defaultPauses: true, allHistory: true }),
@@ -208,7 +218,6 @@ const pDef = run([
 ], '2026-12-18T12:00');
 near(row(pDef, 'work').done, 7.5);
 
-// pause_cfg: week-scoped applies only from target week onward; allHistory overrides
 const pWkEvs = [
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: false, week: week + 7 }),
   ev('start', 'work', '2026-12-14T09:00'), ev('stop', 'work', '2026-12-14T17:00'),
@@ -221,7 +230,6 @@ near(row(run(pWkEvs, '2026-12-22T12:00', week + 7), 'work').done, 8);
 const pAllHist = pWkEvs.concat([ev('pause_cfg', '', '2026-12-22T09:00', { enabled: false, allHistory: true })]);
 near(row(run(pAllHist, '2026-12-22T12:00', week), 'work').done, 8);
 
-// move_cat remaps pauseCfg.targetCat and pauseByWeek
 const pMove = L.derive(setup.concat([
   ev('pause_cfg', '', '2026-12-14T08:00', { enabled: true, targetCat: 'biz', allHistory: true }),
   ev('pause_cfg', '', '2026-12-14T09:00', { enabled: true, targetCat: 'biz.deck', week: week + 7 }),

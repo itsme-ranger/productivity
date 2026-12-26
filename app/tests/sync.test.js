@@ -37,7 +37,7 @@ const events = [
   { id: 'a', ts: t, device: '=HACK()', action: 'start', cat: 'biz', data: {} },
   { id: 'b', ts: t + 3615000, device: 'mac', action: 'stop', cat: 'biz', data: {} },
   { id: 'w', ts: t + 3616000, device: 'mac', action: 'weights', cat: '', data: { week: week, weights: [1, 1, 1, 1, 1, 1, 0.5] } },
-  { id: 'r', ts: t + 3617000, device: 'mac', action: 'stop_rule', cat: '', data: { id: 'sr1', name: 'Rest', cat: 'work', stopCats: [], startCats: ['biz'], autoOnStop: true, showButton: true } },
+  { id: 'r', ts: t + 3617000, device: 'mac', action: 'stop_rule', cat: '', data: { id: 'sr1', name: 'Rest', cat: 'work', stopCats: [], startCats: ['biz'], autoOnStop: false, showButton: true } },
   { id: 'tg', ts: t + 3618000, device: 'mac', action: 'target', cat: '', data: { key: 'biz', week: week, hours: 13 } },
   { id: 'co', ts: t + 3619000, device: 'mac', action: 'cat_order', cat: '', data: { orders: { biz: 0, work: 10 } } },
   { id: 'mv', ts: t + 3620000, device: 'mac', action: 'move_cat', cat: '', data: { from: 'old', to: 'newcat' } },
@@ -49,16 +49,14 @@ assert(out.ok, out.error);
 assert.strictEqual(out.cursor, 9);
 assert.strictEqual(out.events[0].device, 'HACK()');
 assert.strictEqual(sheets.app_summary.rows[0].length, 17);
-out = post({ key: 'secret', since: 9, events }); // retry must not duplicate
+out = post({ key: 'secret', since: 9, events });
 assert(out.ok, out.error);
 assert.strictEqual(out.events.length, 0);
 assert.strictEqual(sheets.app_events.rows.length, 10);
 assert.strictEqual(sheets.app_sessions.rows.length, 2);
 
-// seconds preserved in app_sessions (3615s = 1h 0m 15s)
 assert(Math.abs(sheets.app_sessions.rows[1][4] - 3615 / 3600) < 1e-9);
 
-// history import is repeatable and keeps the subtracting rows
 const d = h => vm.runInContext(`new Date(${t + h * 3600000})`, ctx);
 sheets['work-records'] = sheet([['start', 'end', 'type'], [d(-48), d(-40), 1], [d(-47), d(-46), -1], [d(-30), '', 1]]);
 ctx.importHistory();

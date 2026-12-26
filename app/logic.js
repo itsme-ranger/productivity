@@ -9,8 +9,8 @@ var DEFAULT_PAUSE_CFG = {
   targetCat: 'work',
   days: [0, 1, 2, 3, 4], // 0 = Mon .. 6 = Sun
   allDay: false,
-  startMin: 540,         // 09:00
-  endMin: 1080,          // 18:00
+  startMin: 540, // 09:00
+  endMin: 1080, // 18:00
   defaultPauses: false
 };
 
@@ -72,8 +72,8 @@ function normalizePauseCfg(d) {
   d = d || {};
   var days = Array.isArray(d.days)
     ? dedupe(d.days.map(function (x) { return Math.floor(Number(x)); })
-        .filter(function (x) { return isFinite(x) && x >= 0 && x <= 6; }))
-        .sort(function (a, b) { return a - b; })
+      .filter(function (x) { return isFinite(x) && x >= 0 && x <= 6; }))
+      .sort(function (a, b) { return a - b; })
     : DEFAULT_PAUSE_CFG.days.slice();
   var allDay = !!d.allDay;
   var sMin = d.startMin != null && isFinite(Number(d.startMin))
@@ -130,15 +130,41 @@ function orderedPaths(paths, catOrders) {
 
 function remapWeekMap(map, from, to) {
   var out = {};
-  Object.keys(map || {}).forEach(function (k) {
+  var keys = Object.keys(map || {});
+  // Preserve non-matching keys first, then overlay moved keys so moved data wins on collision.
+  keys.forEach(function (k) {
     if (k.indexOf('combo:') === 0) {
       out[k] = Object.assign({}, map[k]);
       return;
     }
-    var nk = replacePrefix(k, from, to);
-    out[nk] = Object.assign({}, out[nk] || {}, map[k]);
+    if (!matches(k, from)) out[k] = Object.assign({}, out[k] || {}, map[k]);
+  });
+  keys.forEach(function (k) {
+    if (k.indexOf('combo:') !== 0 && matches(k, from)) {
+      var nk = replacePrefix(k, from, to);
+      out[nk] = Object.assign({}, out[nk] || {}, map[k]);
+    }
   });
   return out;
+}
+
+function targetEffectiveWeek(byWeek, week) {
+  var best = null;
+  Object.keys(byWeek || {}).forEach(function (w) {
+    if (+w <= week && (best === null || +w > best)) best = +w;
+  });
+  return best;
+}
+
+function targetHistory(byWeek) {
+  return Object.keys(byWeek || {})
+    .map(Number)
+    .filter(function (w) { return isFinite(w); })
+    .sort(function (a, b) { return a - b; })
+    .map(function (w) {
+      var val = byWeek[w];
+      return { week: w, label: weekLabel(w), hours: val == null ? 0 : Number(val) };
+    });
 }
 
 function derive(events) {
@@ -333,7 +359,7 @@ function derive(events) {
 }
 
 // Signed intervals: real sessions plus configurable automatic pause breaks.
-// By default, a pausing side timer started Mon–Fri between 09:00 and 18:00 is subtracted from work.
+// By default, a pausing side timer started Mon-Fri between 09:00 and 18:00 is subtracted from work.
 function intervals(state, now) {
   var out = [], breaksByTarget = {};
   state.sessions.forEach(function (s) {
@@ -389,10 +415,7 @@ function hoursInWeek(ivs, items, week) {
 
 // A target repeats every week until changed. null or 0 removes it.
 function targetFor(byWeek, week) {
-  var best = null;
-  Object.keys(byWeek || {}).forEach(function (w) {
-    if (+w <= week && (best === null || +w > best)) best = +w;
-  });
+  var best = targetEffectiveWeek(byWeek, week);
   return best === null ? null : byWeek[best] || null;
 }
 
@@ -572,7 +595,8 @@ if (typeof module !== 'undefined') {
     matches: matches, replacePrefix: replacePrefix, orderedPaths: orderedPaths,
     derive: derive, summarize: summarize, intervals: intervals,
     hoursIn: hoursIn, hoursInWeek: hoursInWeek,
-    targetFor: targetFor, weightsFor: weightsFor, normalizeWeights: normalizeWeights,
+    targetFor: targetFor, targetEffectiveWeek: targetEffectiveWeek, targetHistory: targetHistory,
+    weightsFor: weightsFor, normalizeWeights: normalizeWeights,
     weekOf: weekOf, weekLabel: weekLabel, dayIndex: dayIndex, dayStart: dayStart, weekday: weekday
   };
 }
